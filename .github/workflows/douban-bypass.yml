@@ -464,6 +464,7 @@ jobs:
                   env[target] = env[prefixed]
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
+          print(f"BOOKFIX_ENV_ALIAS AUTHOR_DS={env.get('AUTHOR_DATA_SOURCE_ID')} PRESS_DS={env.get('PRESS_DATA_SOURCE_ID')}", flush=True)
           for key in ("NOTION_TOKEN", "BOOK_DATA_SOURCE_ID", "AUTHOR_DATA_SOURCE_ID", "PRESS_DATA_SOURCE_ID"):
               print(f"BOOKFIX_ENV_{key}={'<已设置>' if env.get(key) else '<空>'}", flush=True)
 
@@ -655,9 +656,13 @@ jobs:
           apply_service_env(env, "douban")
           for prefixed, target in (
               ("READING_AUTHOR_DATA_SOURCE_ID", "AUTHOR_DATA_SOURCE_ID"),
+              ("READING_AUTHOR_DATABASE_ID", "AUTHOR_DATABASE_ID"),
               ("READING_PUBLISHER_DATA_SOURCE_ID", "PRESS_DATA_SOURCE_ID"),
+              ("READING_PUBLISHER_DATABASE_ID", "PRESS_DATABASE_ID"),
           ):
-              if prefixed in env and target not in env:
+              # 无条件覆盖：apply_service_env 自带的 AUTHOR_*/PRESS_* 指向播客模板的库，
+              # 图书同步必须用 READING_* 指向的读书模板库。
+              if prefixed in env and env.get(prefixed):
                   env[target] = env[prefixed]
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 

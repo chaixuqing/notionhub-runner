@@ -67,7 +67,7 @@ jobs:
   bypass:
     name: 同步豆瓣（无服务端授权）
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 360
     env:
       DOUBAN_CONFIG: ${{ secrets.DOUBAN_CONFIG }}
     steps:

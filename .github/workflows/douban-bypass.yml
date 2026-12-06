@@ -911,6 +911,93 @@ jobs:
               print(s)
           PY
 
+
+      - name: 探针：作者库诊断（数据源 schema + 行数 + 样本）
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          notion_data = config.get("DOUBAN_NOTION_DATA", {})
+          if isinstance(notion_data, str):
+              try:
+                  notion_data = json.loads(notion_data)
+              except Exception:
+                  notion_data = {}
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def pick(*needles):
+              for key, value in notion_data.items():
+                  if all(n.lower() in key.lower() for n in needles):
+                      return value
+              return None
+
+          author_ds = pick("READING", "AUTHOR", "DATA_SOURCE_ID") or pick("AUTHOR", "DATA_SOURCE_ID")
+          press_ds = pick("READING", "PUBLISHER", "DATA_SOURCE_ID") or pick("PRESS", "DATA_SOURCE_ID")
+          print(f"AUTHOR_DS={'<已设置>' if author_ds else '<空>'} PRESS_DS={'<已设置>' if press_ds else '<空>'}")
+          print(f"AUTHOR_DS_ID={author_ds}")
+          print(f"PRESS_DS_ID={press_ds}")
+
+          def api(url, payload=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              last = None
+              for attempt in range(10):
+                  req = urllib.request.Request(url, data=data, headers=headers,
+                                               method="POST" if data else "GET")
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      last = exc
+                      if exc.code != 429:
+                          raise
+                      time.sleep(min(int(exc.headers.get("Retry-After", "5") or 5), 30))
+                  except Exception:
+                      time.sleep(5)
+              raise last
+
+          for label, ds in (("AUTHOR", author_ds), ("PRESS", press_ds)):
+              if not ds:
+                  continue
+              try:
+                  info = api(f"https://api.notion.com/v1/data_sources/{ds}")
+                  props = {k: v.get("type") for k, v in (info.get("properties") or {}).items()}
+                  print(f"PROBE_{label}_SCHEMA={json.dumps(props, ensure_ascii=False)}")
+                  parent = info.get("parent") or {}
+                  print(f"PROBE_{label}_PARENT={json.dumps(parent, ensure_ascii=False)}")
+              except Exception as exc:
+                  print(f"PROBE_{label}_SCHEMA_ERROR={exc}")
+              rows, cursor = [], None
+              while True:
+                  body = {"page_size": 100}
+                  if cursor:
+                      body["start_cursor"] = cursor
+                  payload = api(f"https://api.notion.com/v1/data_sources/{ds}/query", body)
+                  rows.extend(payload.get("results", []))
+                  cursor = payload.get("next_cursor")
+                  if not payload.get("has_more"):
+                      break
+              titles = []
+              for row in rows[:8]:
+                  for v in (row.get("properties") or {}).values():
+                      if v.get("type") == "title":
+                          titles.append("".join(t.get("plain_text", "") for t in v.get("title", [])))
+                          break
+              print(f"PROBE_{label}_ROWS={len(rows)} SAMPLE={json.dumps(titles, ensure_ascii=False)}")
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash

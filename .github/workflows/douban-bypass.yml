@@ -571,6 +571,89 @@ jobs:
               print(f"VERIFY_{label.upper()}_RELATION_BY_PROP={json.dumps(rel_names, ensure_ascii=False)}")
               print(f"VERIFY_{label.upper()}_SAMPLE={json.dumps(sample, ensure_ascii=False)}")
           PY
+
+      - name: 列出缺失图片的行（诊断）
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          notion_data = config.get("DOUBAN_NOTION_DATA", {})
+          if isinstance(notion_data, str):
+              try:
+                  notion_data = json.loads(notion_data)
+              except Exception:
+                  notion_data = {}
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def api(url, payload=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              last = None
+              for attempt in range(10):
+                  req = urllib.request.Request(url, data=data, headers=headers,
+                                               method="POST" if data else "GET")
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      last = exc
+                      if exc.code != 429:
+                          raise
+                      time.sleep(min(int(exc.headers.get("Retry-After", "5") or 5), 30))
+                  except Exception:
+                      time.sleep(5)
+              raise last
+
+          def pick(*needles):
+              for key, value in notion_data.items():
+                  if all(n.lower() in key.lower() for n in needles):
+                      return value
+              return None
+
+          ds = pick("MOVIE", "DATA_SOURCE_ID")
+          rows, cursor = [], None
+          while True:
+              body = {"page_size": 100}
+              if cursor:
+                  body["start_cursor"] = cursor
+              payload = api(f"https://api.notion.com/v1/data_sources/{ds}/query", body)
+              rows.extend(payload.get("results", []))
+              cursor = payload.get("next_cursor")
+              if not payload.get("has_more"):
+                  break
+
+          missing = []
+          for row in rows:
+              title = None
+              for prop in row.get("properties", {}).values():
+                  if prop.get("type") == "title":
+                      title = "".join(p.get("plain_text", "") for p in prop.get("title", []))
+                      break
+              has_icon = bool(row.get("icon"))
+              has_cover = bool(row.get("cover"))
+              if not has_icon or not has_cover:
+                  missing.append((title, has_icon, has_cover, row.get("id")))
+
+          print(f"NO_IMAGE_TOTAL={len(missing)} / {len(rows)}")
+          print(f"NO_IMAGE_ONLY_ICON={sum(1 for _, i, c, _ in missing if i and not c)}")
+          print(f"NO_IMAGE_ONLY_COVER={sum(1 for _, i, c, _ in missing if c and not i)}")
+          print(f"NO_IMAGE_NEITHER={sum(1 for _, i, c, _ in missing if not i and not c)}")
+          for title, i, c, page_id in missing[:40]:
+              print(f"NO_IMAGE_ROW icon={int(i)} cover={int(c)} page={page_id} {title}")
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash

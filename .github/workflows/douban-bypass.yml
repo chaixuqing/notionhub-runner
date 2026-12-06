@@ -430,7 +430,7 @@ jobs:
 
       - name: 修复 5/5：图书作者/出版社回填（限条数，防豆瓣风控）
         if: always() && inputs.repair == 'true'
-        timeout-minutes: 100
+        timeout-minutes: 150
         shell: bash
         run: |
           set -euo pipefail

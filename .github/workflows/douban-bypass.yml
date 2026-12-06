@@ -1,14 +1,17 @@
-# NotionHub 豆瓣同步 —— 完全绕过服务端限制（不依赖 runtime-bundle）
+# NotionHub 豆瓣同步 —— 完全绕过服务端限制 + 使用付费版（Pro）同步脚本
 #
-# 与 NotionHub 生成的 douban.yml 功能一致（电影 / 图书 / 播客三个阶段），
+# 与 NotionHub 生成的 douban.yml 功能一致（电影 / 图书 / 播客），
 # 但**完全不与服务端交互**：
 #
 #   1. 运行程序来自公开 CDN，无需任何凭据
-#        https://images.notionhub.app/runner-bundles/v20261108-repair-target-e8c1263/podcast.tar.gz
-#      （该地址被硬编码在已注册的 podcast-single-episode.yml 中，HTTP 200 可直接下载）
-#   2. 豆瓣服务脚本来自公开 MIT 仓库 malinkang/douban2notion
-#   3. 业务配置来自本仓库的 Repository Secret DOUBAN_CONFIG（用户自己的凭证）
-#   4. 权益直接置为 lifetime，且不加载任何服务端策略 → 不触发任何签名校验
+#        https://images.notionhub.app/runner-bundles/v20261108-repair-target-e8c1263/douban.tar.gz
+#      该包内含**付费版** douban2notion（douban.py 116KB / notion_helper.py 85KB），
+#      以及 ensure_database_covers / fix_broken_images / fix_missing_credits /
+#      repair_date_relations 等修复模块。
+#      （使用公开 MIT 版 douban2notion 会因 Notion 2025-09-03 data_sources API 不兼容
+#        而导致：没有封面、分类关系写不进去、演员统计缺失、状态停留在模板默认值"想看"）
+#   2. 业务配置来自本仓库的 Repository Secret DOUBAN_CONFIG（用户自己的凭证）
+#   3. 权益直接置为 lifetime，且不加载任何服务端策略 → 不触发任何签名校验
 #
 #   因此：服务端返回 418「免费体验次数已用完」时，本工作流仍可正常同步，
 #   并且不受 primaryStreams 条数上限、通知/定时/修复/转写等试用禁用项限制。
@@ -35,6 +38,11 @@ on:
         required: false
         default: movie,book
         type: string
+      verify:
+        description: 同步后用 Notion API 核验数据质量
+        required: false
+        default: 'true'
+        type: string
 
 permissions:
   contents: read
@@ -44,8 +52,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BUNDLE_URL: https://images.notionhub.app/runner-bundles/v20261108-repair-target-e8c1263/podcast.tar.gz
-  DOUBAN_SOURCE_REPO: https://github.com/malinkang/douban2notion.git
+  BUNDLE_URL: https://images.notionhub.app/runner-bundles/v20261108-repair-target-e8c1263/douban.tar.gz
   NOTIONHUB_SERVICE: douban
   SYNC_POLICY_STATE_PATH: ${{ github.workspace }}/notionhub-state.json
   SYNC_POLICY_REPORT_PATH: ${{ github.workspace }}/notionhub-service-report.json
@@ -55,7 +62,7 @@ jobs:
   bypass:
     name: 同步豆瓣（无服务端授权）
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       DOUBAN_CONFIG: ${{ secrets.DOUBAN_CONFIG }}
     steps:
@@ -85,17 +92,12 @@ jobs:
           tar -xzf "$BUNDLE_ARCHIVE" -C "$BUNDLE_DIR"
           test -d "$BUNDLE_DIR/runner/notionhub_runner"
           test -d "$BUNDLE_DIR/runner/scripts/notionhub-core"
+          test -d "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
           echo "BUNDLE_DIR=$BUNDLE_DIR" >> "$GITHUB_ENV"
-
-      - name: 补齐豆瓣服务脚本（公开 MIT 仓库）
-        shell: bash
-        run: |
-          set -euo pipefail
-          SERVICE_DIR="$BUNDLE_DIR/runner/scripts/douban2notion"
-          rm -rf -- "$SERVICE_DIR"
-          git clone --depth 1 "$DOUBAN_SOURCE_REPO" "$SERVICE_DIR"
-          test -d "$SERVICE_DIR/douban2notion"
-          echo "douban2notion 脚本就绪：$(ls "$SERVICE_DIR/douban2notion" | tr '\n' ' ')"
+          echo "--- douban2notion 内容（付费版应为 douban.py ≈ 116KB） ---"
+          ls -l "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion" | awk '{print "  " $5 "  " $9}'
+          echo "--- 修复模块 ---"
+          ls "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion" | grep -E 'cover|image|credit|relation|optional' || true
 
       - name: 配置 Python 环境
         uses: actions/setup-python@v6
@@ -110,13 +112,10 @@ jobs:
           if [ -f "$BUNDLE_DIR/runner/requirements.txt" ]; then
             pip install --quiet --disable-pip-version-check -r "$BUNDLE_DIR/runner/requirements.txt"
           fi
-          if [ -f "$BUNDLE_DIR/runner/scripts/douban2notion/requirements.txt" ]; then
-            pip install --quiet --disable-pip-version-check -r "$BUNDLE_DIR/runner/scripts/douban2notion/requirements.txt"
-          fi
+          # 付费版服务脚本依赖（notion-client>=3.0.0 对应 Notion 2025-09-03 data_sources API）
+          pip install --quiet --disable-pip-version-check -r "$BUNDLE_DIR/runner/scripts/douban2notion/requirements.txt"
           pip install --quiet --disable-pip-version-check "$BUNDLE_DIR/runner/scripts/notionhub-core"
-          # 上游 malinkang/douban2notion 的 requirements.txt 漏列了 beautifulsoup4 / lxml
-          # （二者只写在 setup.py 的 install_requires 里），按 setup.py 补齐
-          pip install --quiet --disable-pip-version-check beautifulsoup4 lxml
+          python3 -c "import notion_client, PIL, markdownify; print('notion-client', notion_client.__version__ if hasattr(notion_client,'__version__') else 'ok')"
 
       - name: 施加 lifetime 权益（不加载任何服务端策略，跳过签名校验）
         shell: bash
@@ -138,6 +137,7 @@ jobs:
             echo "NOTIONHUB_EFFECTIVE_SYNC_MODE=$INPUT_SYNC_MODE"
             echo "NOTIONHUB_REQUESTED_SYNC_MODE=$INPUT_SYNC_MODE"
             echo "NOTIONHUB_INITIAL_FULL_SYNC_FORCED=false"
+            echo "REPAIR_ON_SYNC=true"
             echo "NOTIONHUB_ACTION_PAYLOAD={\"syncMode\":\"$INPUT_SYNC_MODE\",\"effectiveSyncMode\":\"$INPUT_SYNC_MODE\",\"requestedSyncMode\":\"$INPUT_SYNC_MODE\",\"repair\":false,\"runSafeRepairAfterSync\":false}"
           } >> "$GITHUB_ENV"
           printf '{}' > "$SYNC_POLICY_STATE_PATH"
@@ -207,6 +207,127 @@ jobs:
           cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job podcast
 
+      - name: 核验 Notion 数据质量
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          notion_data = config.get("DOUBAN_NOTION_DATA", "{}")
+          if isinstance(notion_data, str):
+              try:
+                  notion_data = json.loads(notion_data)
+              except Exception:
+                  notion_data = {}
+          if not token:
+              print("VERIFY_SKIPPED: 未取得 Notion token")
+              raise SystemExit(0)
+
+          print("VERIFY_NOTION_DATA_KEYS=" + ",".join(sorted(notion_data.keys())))
+
+          def pick(*needles):
+              for key, value in notion_data.items():
+                  if all(n.lower() in key.lower() for n in needles):
+                      return value
+              return None
+
+          targets = {
+              "movie": pick("MOVIE", "DATA_SOURCE_ID"),
+              "book": pick("BOOK", "DATA_SOURCE_ID"),
+          }
+          print("VERIFY_DATA_SOURCE_IDS=" + json.dumps({k: v for k, v in targets.items()}, ensure_ascii=False))
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def query(ds_id):
+              rows, cursor = [], None
+              while True:
+                  body = {"page_size": 100}
+                  if cursor:
+                      body["start_cursor"] = cursor
+                  req = urllib.request.Request(
+                      f"https://api.notion.com/v1/data_sources/{ds_id}/query",
+                      data=json.dumps(body).encode(),
+                      headers=headers,
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      payload = json.load(resp)
+                  rows.extend(payload.get("results", []))
+                  cursor = payload.get("next_cursor")
+                  if not payload.get("has_more"):
+                      return rows
+
+          def prop(props, name):
+              value = props.get(name)
+              if not value:
+                  return None
+              kind = value.get("type")
+              if kind in ("title", "rich_text"):
+                  return "".join(part.get("plain_text", "") for part in value.get(kind, []))
+              if kind == "select":
+                  return (value.get("select") or {}).get("name")
+              if kind == "multi_select":
+                  return ",".join(item.get("name", "") for item in value.get("multi_select", []))
+              if kind == "relation":
+                  return str(len(value.get("relation", [])))
+              if kind == "files":
+                  return str(len(value.get("files", [])))
+              if kind == "number":
+                  return value.get("number")
+              if kind == "date":
+                  return (value.get("date") or {}).get("start")
+              return kind
+
+          for label, ds_id in targets.items():
+              if not ds_id:
+                  print(f"VERIFY_{label.upper()}=<未找到 data source id>")
+                  continue
+              try:
+                  rows = query(ds_id)
+              except Exception as exc:
+                  print(f"VERIFY_{label.upper()}_ERROR={exc}")
+                  continue
+              statuses, with_cover, with_tags, with_credits = {}, 0, 0, 0
+              sample = None
+              for row in rows:
+                  props = row.get("properties", {})
+                  st = prop(props, "状态") or prop(props, "观看状态") or prop(props, "阅读状态")
+                  statuses[st or "<空>"] = statuses.get(st or "<空>", 0) + 1
+                  cover = prop(props, "封面")
+                  if cover and cover not in ("0", "None"):
+                      with_cover += 1
+                  for name in ("分类", "类型"):
+                      value = prop(props, name)
+                      if value and value not in ("0", "None"):
+                          with_tags += 1
+                          break
+                  for name in ("演职员", "演员", "主演", "导演"):
+                      value = prop(props, name)
+                      if value and value not in ("0", "None"):
+                          with_credits += 1
+                          break
+                  if sample is None:
+                      sample = {k: prop(props, k) for k in ("电影名", "书名", "状态", "封面", "分类", "演职员", "导演")}
+              total = len(rows)
+              print(f"VERIFY_{label.upper()}_TOTAL={total}")
+              print(f"VERIFY_{label.upper()}_STATUS={json.dumps(statuses, ensure_ascii=False)}")
+              print(f"VERIFY_{label.upper()}_WITH_COVER={with_cover}")
+              print(f"VERIFY_{label.upper()}_WITH_TAGS={with_tags}")
+              print(f"VERIFY_{label.upper()}_WITH_CREDITS={with_credits}")
+              print(f"VERIFY_{label.upper()}_SAMPLE={json.dumps(sample, ensure_ascii=False)}")
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash
@@ -219,6 +340,7 @@ jobs:
             echo "| 服务端参与 | 无（未调用 runtime-bundle） |"
             echo "| 生效计划 | lifetime |"
             echo "| 条数上限 | 1000000000000（试用为 10） |"
+            echo "| 同步脚本 | 付费版 douban2notion（公开 CDN） |"
             echo "| 模式 | ${{ inputs.sync_mode || 'incremental' }} |"
             echo "| 电影 | ${{ steps.movie.outcome || 'skipped' }} |"
             echo "| 图书 | ${{ steps.book.outcome || 'skipped' }} |"

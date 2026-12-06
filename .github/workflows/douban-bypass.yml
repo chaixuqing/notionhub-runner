@@ -633,7 +633,12 @@ jobs:
                   if not name or len(name) > 6:
                       continue
                   for cat in CATEGORY_WHITELIST:
-                      if name == cat or (len(name) >= 2 and (cat.startswith(name) or name.startswith(cat)) and abs(len(name) - len(cat)) <= 2):
+                      if name == cat:
+                          if cat not in hits:
+                              hits.append(cat)
+                          break
+                      # 只允许「国别+文学/哲学」这类后缀组合（中国文学），避免"中国"单独误判
+                      if len(name) >= 3 and (cat.endswith(name) or name.endswith(cat)) and len(cat) <= len(name) + 1:
                           if cat not in hits:
                               hits.append(cat)
                           break

@@ -62,6 +62,9 @@ env:
   SYNC_POLICY_STATE_PATH: ${{ github.workspace }}/notionhub-state.json
   SYNC_POLICY_REPORT_PATH: ${{ github.workspace }}/notionhub-service-report.json
   NOTIONHUB_TARGET_RESULTS_PATH: ${{ github.workspace }}/notionhub-target-results.json
+  RELATION_LIMIT: '1200'
+  COVER_LIMIT: '1200'
+  CREDIT_LIMIT: '300'
 
 jobs:
   bypass:

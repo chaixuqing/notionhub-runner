@@ -114,6 +114,9 @@ jobs:
             pip install --quiet --disable-pip-version-check -r "$BUNDLE_DIR/runner/scripts/douban2notion/requirements.txt"
           fi
           pip install --quiet --disable-pip-version-check "$BUNDLE_DIR/runner/scripts/notionhub-core"
+          # 上游 malinkang/douban2notion 的 requirements.txt 漏列了 beautifulsoup4 / lxml
+          # （二者只写在 setup.py 的 install_requires 里），按 setup.py 补齐
+          pip install --quiet --disable-pip-version-check beautifulsoup4 lxml
 
       - name: 施加 lifetime 权益（不加载任何服务端策略，跳过签名校验）
         shell: bash

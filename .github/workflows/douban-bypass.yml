@@ -229,9 +229,23 @@ jobs:
 
           env = dict(os.environ)
           apply_service_env(env, "douban")
+
+          # NotionHelper 通过 os.getenv 实时读取，因此必须写回真实环境，
+          # 否则 in-process 调用拿到的 data_source_id 全是 None。
+          # 另外补齐付费模板里「无前缀」的日期库 id（DAY/WEEK/MONTH/YEAR）。
+          for period in ("DAY", "WEEK", "MONTH", "YEAR"):
+              for prefix in ("MOVIE_", "BOOK_", "MUSIC_", "GAME_", "PODCAST_", "STAGE_", "READING_"):
+                  for suffix in ("_DATA_SOURCE_ID", "_DATABASE_ID"):
+                      source = f"{prefix}{period}{suffix}"
+                      if source in env and f"{period}{suffix}" not in env:
+                          env[f"{period}{suffix}"] = env[source]
+                          break
+          os.environ.update({k: str(v) for k, v in env.items() if v is not None})
+
           for key in ("NOTION_TOKEN", "NOTION_DATA", "MOVIE_DATA_SOURCE_ID",
                       "BOOK_DATA_SOURCE_ID", "DOUBAN", "DOUBAN_API_TOKEN",
-                      "ACTIVATION_CODE", "DOUBAN_NAME", "DOUBAN_UID"):
+                      "ACTIVATION_CODE", "DOUBAN_NAME", "DOUBAN_UID",
+                      "DAY_DATA_SOURCE_ID", "CATEGORY_DATA_SOURCE_ID"):
               print(f"FIXER_ENV_{key}={'<已设置>' if env.get(key) else '<空>'}", flush=True)
 
           # 1) 确保模板具备「封面」等属性（付费版 schema ensure）

@@ -216,7 +216,7 @@ jobs:
           python -m notionhub_runner sync douban --job podcast
 
       - name: 修复 1/4：补齐模板属性（封面等）
-        if: always() && inputs.repair == 'true'
+        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -259,7 +259,7 @@ jobs:
           PY
 
       - name: 修复 2/4：演职员回填（限条数，防豆瓣风控）
-        if: always() && inputs.repair == 'true'
+        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -314,7 +314,7 @@ jobs:
           PY
 
       - name: 修复 3/4：日期关系（限条数）
-        if: always() && inputs.repair == 'true'
+        if: false
         timeout-minutes: 40
         shell: bash
         run: |

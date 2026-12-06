@@ -654,6 +654,97 @@ jobs:
               print(f"NO_IMAGE_ROW icon={int(i)} cover={int(c)} page={page_id} {title}")
           PY
 
+
+      - name: 探针：核对带评语图书的短评字段
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          notion_data = config.get("DOUBAN_NOTION_DATA", {})
+          if isinstance(notion_data, str):
+              try:
+                  notion_data = json.loads(notion_data)
+              except Exception:
+                  notion_data = {}
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def pick(*needles):
+              for key, value in notion_data.items():
+                  if all(n.lower() in key.lower() for n in needles):
+                      return value
+              return None
+
+          ds = pick("BOOK", "DATA_SOURCE_ID")
+
+          def api(url, payload=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              last = None
+              for attempt in range(10):
+                  req = urllib.request.Request(url, data=data, headers=headers,
+                                               method="POST" if data else "GET")
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      last = exc
+                      if exc.code != 429:
+                          raise
+                      time.sleep(min(int(exc.headers.get("Retry-After", "5") or 5), 30))
+                  except Exception:
+                      time.sleep(5)
+              raise last
+
+          rows, cursor = [], None
+          while True:
+              body = {"page_size": 100}
+              if cursor:
+                  body["start_cursor"] = cursor
+              payload = api(f"https://api.notion.com/v1/data_sources/{ds}/query", body)
+              rows.extend(payload.get("results", []))
+              cursor = payload.get("next_cursor")
+              if not payload.get("has_more"):
+                  break
+
+          total = len(rows)
+          with_comment = 0
+          comment_len_total = 0
+          samples = []
+          for row in rows:
+              props = row.get("properties", {})
+              title = None
+              for v in props.values():
+                  if v.get("type") == "title":
+                      title = "".join(t.get("plain_text", "") for t in v.get("title", []))
+                      break
+              sp = props.get("短评") or {}
+              text = ""
+              if sp.get("type") == "rich_text":
+                  text = "".join(t.get("plain_text", "") for t in sp.get("rich_text", []))
+              if text.strip():
+                  with_comment += 1
+                  comment_len_total += len(text)
+                  if len(samples) < 5:
+                      samples.append(f"PROBE_COMMENT 《{title}》: {text[:50]}")
+          print(f"PROBE_TOTAL={total}")
+          print(f"PROBE_WITH_COMMENT={with_comment}")
+          print(f"PROBE_AVG_LEN={comment_len_total // max(with_comment, 1)}")
+          for s in samples:
+              print(s)
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash

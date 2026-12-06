@@ -207,6 +207,43 @@ jobs:
           cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job podcast
 
+      - name: 补齐封面与演职员统计（付费版修复模块）
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
+          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
+          python3 - <<'PY'
+          import os
+          import shlex
+          import sys
+
+          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
+          sys.path.insert(0, runner_root)
+          from notionhub_runner.env import apply_service_env
+
+          env = dict(os.environ)
+          apply_service_env(env, "douban")
+          for key in ("NOTION_TOKEN", "NOTION_DATA", "MOVIE_DATA_SOURCE_ID",
+                      "BOOK_DATA_SOURCE_ID", "DOUBAN", "DOUBAN_API_TOKEN",
+                      "ACTIVATION_CODE", "DOUBAN_NAME", "DOUBAN_UID"):
+              print(f"FIXER_ENV_{key}={'<已设置>' if env.get(key) else '<空>'}")
+          with open("/tmp/runner_env.sh", "w", encoding="utf-8") as handle:
+              for key, value in env.items():
+                  if value is None:
+                      continue
+                  handle.write(f"export {key}={shlex.quote(str(value))}\n")
+          print(f"FIXER_ENV_VARS={len(env)}")
+          PY
+          set -a
+          . /tmp/runner_env.sh
+          set +a
+          for SCRIPT in ensure_database_covers fix_missing_credits fix_broken_images; do
+            echo "===== $SCRIPT ====="
+            python3 "$SCRIPT.py" 2>&1 | tail -40 || echo "（$SCRIPT 非零退出，继续）"
+          done
+
       - name: 核验 Notion 数据质量
         if: always() && inputs.verify == 'true'
         shell: bash
@@ -219,7 +256,7 @@ jobs:
 
           config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
           token = config.get("DOUBAN_NOTION_TOKEN", "")
-          notion_data = config.get("DOUBAN_NOTION_DATA", "{}")
+          notion_data = config.get("DOUBAN_NOTION_DATA", {})
           if isinstance(notion_data, str):
               try:
                   notion_data = json.loads(notion_data)
@@ -229,7 +266,18 @@ jobs:
               print("VERIFY_SKIPPED: 未取得 Notion token")
               raise SystemExit(0)
 
-          print("VERIFY_NOTION_DATA_KEYS=" + ",".join(sorted(notion_data.keys())))
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def api(url, payload=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              req = urllib.request.Request(url, data=data, headers=headers,
+                                           method="POST" if data else "GET")
+              with urllib.request.urlopen(req, timeout=90) as resp:
+                  return json.load(resp)
 
           def pick(*needles):
               for key, value in notion_data.items():
@@ -241,13 +289,36 @@ jobs:
               "movie": pick("MOVIE", "DATA_SOURCE_ID"),
               "book": pick("BOOK", "DATA_SOURCE_ID"),
           }
-          print("VERIFY_DATA_SOURCE_IDS=" + json.dumps({k: v for k, v in targets.items()}, ensure_ascii=False))
 
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Notion-Version": "2025-09-03",
-              "Content-Type": "application/json",
-          }
+          def read_prop(value):
+              if not value:
+                  return None
+              kind = value.get("type")
+              if kind in ("title", "rich_text"):
+                  return "".join(p.get("plain_text", "") for p in value.get(kind, []))
+              if kind == "select":
+                  return (value.get("select") or {}).get("name")
+              if kind == "status":
+                  return (value.get("status") or {}).get("name")
+              if kind == "multi_select":
+                  return ",".join(i.get("name", "") for i in value.get("multi_select", []))
+              if kind == "relation":
+                  return len(value.get("relation", []))
+              if kind == "files":
+                  return len(value.get("files", []))
+              if kind == "url":
+                  return bool(value.get("url"))
+              if kind == "checkbox":
+                  return value.get("checkbox")
+              if kind == "number":
+                  return value.get("number")
+              if kind == "date":
+                  return (value.get("date") or {}).get("start")
+              if kind == "rollup":
+                  return "rollup"
+              if kind == "formula":
+                  return "formula"
+              return kind
 
           def query(ds_id):
               rows, cursor = [], None
@@ -255,79 +326,82 @@ jobs:
                   body = {"page_size": 100}
                   if cursor:
                       body["start_cursor"] = cursor
-                  req = urllib.request.Request(
-                      f"https://api.notion.com/v1/data_sources/{ds_id}/query",
-                      data=json.dumps(body).encode(),
-                      headers=headers,
-                      method="POST",
-                  )
-                  with urllib.request.urlopen(req, timeout=60) as resp:
-                      payload = json.load(resp)
+                  payload = api(f"https://api.notion.com/v1/data_sources/{ds_id}/query", body)
                   rows.extend(payload.get("results", []))
                   cursor = payload.get("next_cursor")
                   if not payload.get("has_more"):
                       return rows
-
-          def prop(props, name):
-              value = props.get(name)
-              if not value:
-                  return None
-              kind = value.get("type")
-              if kind in ("title", "rich_text"):
-                  return "".join(part.get("plain_text", "") for part in value.get(kind, []))
-              if kind == "select":
-                  return (value.get("select") or {}).get("name")
-              if kind == "multi_select":
-                  return ",".join(item.get("name", "") for item in value.get("multi_select", []))
-              if kind == "relation":
-                  return str(len(value.get("relation", [])))
-              if kind == "files":
-                  return str(len(value.get("files", [])))
-              if kind == "number":
-                  return value.get("number")
-              if kind == "date":
-                  return (value.get("date") or {}).get("start")
-              return kind
 
           for label, ds_id in targets.items():
               if not ds_id:
                   print(f"VERIFY_{label.upper()}=<未找到 data source id>")
                   continue
               try:
+                  schema = api(f"https://api.notion.com/v1/data_sources/{ds_id}")
+              except Exception as exc:
+                  print(f"VERIFY_{label.upper()}_SCHEMA_ERROR={exc}")
+                  continue
+              props_schema = schema.get("properties", {})
+              type_map = {name: meta.get("type") for name, meta in props_schema.items()}
+              print(f"VERIFY_{label.upper()}_SCHEMA=" + json.dumps(type_map, ensure_ascii=False))
+
+              file_props = [n for n, t in type_map.items() if t == "files"]
+              status_props = [n for n, t in type_map.items() if t in ("status", "select")]
+              relation_props = [n for n, t in type_map.items() if t == "relation"]
+              print(f"VERIFY_{label.upper()}_FILE_PROPS={json.dumps(file_props, ensure_ascii=False)}")
+              print(f"VERIFY_{label.upper()}_STATUS_PROPS={json.dumps(status_props, ensure_ascii=False)}")
+              print(f"VERIFY_{label.upper()}_RELATION_PROPS={json.dumps(relation_props, ensure_ascii=False)}")
+
+              try:
                   rows = query(ds_id)
               except Exception as exc:
                   print(f"VERIFY_{label.upper()}_ERROR={exc}")
                   continue
-              statuses, with_cover, with_tags, with_credits = {}, 0, 0, 0
+
+              status_dist, with_cover, with_any_relation = {}, 0, 0
+              cover_names, rel_names = {}, {}
               sample = None
               for row in rows:
                   props = row.get("properties", {})
-                  st = prop(props, "状态") or prop(props, "观看状态") or prop(props, "阅读状态")
-                  statuses[st or "<空>"] = statuses.get(st or "<空>", 0) + 1
-                  cover = prop(props, "封面")
-                  if cover and cover not in ("0", "None"):
-                      with_cover += 1
-                  for name in ("分类", "类型"):
-                      value = prop(props, name)
-                      if value and value not in ("0", "None"):
-                          with_tags += 1
+                  st = None
+                  for name in status_props:
+                      if "状态" in name or "状态" in name:
+                          st = read_prop(props.get(name))
                           break
-                  for name in ("演职员", "演员", "主演", "导演"):
-                      value = prop(props, name)
-                      if value and value not in ("0", "None"):
-                          with_credits += 1
+                  if st is None and status_props:
+                      st = read_prop(props.get(status_props[0]))
+                  key = st if st else "<空>"
+                  status_dist[key] = status_dist.get(key, 0) + 1
+
+                  for name in file_props:
+                      count = read_prop(props.get(name)) or 0
+                      if isinstance(count, int) and count > 0:
+                          with_cover += 1
+                          cover_names[name] = cover_names.get(name, 0) + 1
                           break
+
+                  hit = False
+                  for name in relation_props:
+                      count = read_prop(props.get(name)) or 0
+                      if isinstance(count, int) and count > 0:
+                          rel_names[name] = rel_names.get(name, 0) + 1
+                          hit = True
+                  if hit:
+                      with_any_relation += 1
+
                   if sample is None:
-                      sample = {k: prop(props, k) for k in ("电影名", "书名", "状态", "封面", "分类", "演职员", "导演")}
+                      sample = {name: read_prop(props.get(name))
+                                for name in list(type_map.keys())[:14]}
+
               total = len(rows)
               print(f"VERIFY_{label.upper()}_TOTAL={total}")
-              print(f"VERIFY_{label.upper()}_STATUS={json.dumps(statuses, ensure_ascii=False)}")
+              print(f"VERIFY_{label.upper()}_STATUS={json.dumps(status_dist, ensure_ascii=False)}")
               print(f"VERIFY_{label.upper()}_WITH_COVER={with_cover}")
-              print(f"VERIFY_{label.upper()}_WITH_TAGS={with_tags}")
-              print(f"VERIFY_{label.upper()}_WITH_CREDITS={with_credits}")
+              print(f"VERIFY_{label.upper()}_COVER_BY_PROP={json.dumps(cover_names, ensure_ascii=False)}")
+              print(f"VERIFY_{label.upper()}_WITH_RELATION={with_any_relation}")
+              print(f"VERIFY_{label.upper()}_RELATION_BY_PROP={json.dumps(rel_names, ensure_ascii=False)}")
               print(f"VERIFY_{label.upper()}_SAMPLE={json.dumps(sample, ensure_ascii=False)}")
           PY
-
       - name: 生成运行摘要
         if: always()
         shell: bash

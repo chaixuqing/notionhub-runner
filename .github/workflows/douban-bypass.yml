@@ -362,7 +362,7 @@ jobs:
 
       - name: 修复 4/4：封面外链转存为 Notion 自有文件（限条数）
         if: always() && inputs.repair == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 100
         shell: bash
         run: |
           set -euo pipefail

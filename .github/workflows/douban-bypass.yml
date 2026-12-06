@@ -998,6 +998,32 @@ jobs:
               print(f"PROBE_{label}_ROWS={len(rows)} SAMPLE={json.dumps(titles, ensure_ascii=False)}")
           PY
 
+
+      - name: 探针：apply_service_env 的作者/出版社 env 对照
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
+          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
+          python3 - <<'PY'
+          import os
+          import sys
+
+          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
+          script_root = os.path.abspath(os.path.join(os.getcwd(), ".."))
+          sys.path.insert(0, runner_root)
+          sys.path.insert(0, script_root)
+          from notionhub_runner.env import apply_service_env
+
+          env = dict(os.environ)
+          apply_service_env(env, "douban")
+          for key in sorted(env):
+              if "AUTHOR" in key or "PRESS" in key or "PUBLISHER" in key:
+                  val = str(env.get(key) or "")
+                  print(f"ENVDBG {key}={val[:60]}")
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash

@@ -284,7 +284,7 @@ jobs:
           print(f"POC_FORGED_PRIMARY_STREAMS={json.dumps(forged['primaryStreams'], ensure_ascii=False)}")
           PY
 
-            - name: 初始化同步进度
+      - name: 初始化同步进度
         shell: bash
         env:
           INPUT_SYNC_MODE: ${{ inputs.sync_mode || 'incremental' }}
@@ -666,7 +666,7 @@ jobs:
           print(f"POC_FORGED_PRIMARY_STREAMS={json.dumps(forged['primaryStreams'], ensure_ascii=False)}")
           PY
 
-            - name: 初始化同步进度
+      - name: 初始化同步进度
         shell: bash
         env:
           INPUT_SYNC_MODE: ${{ inputs.sync_mode || 'incremental' }}
@@ -1044,7 +1044,7 @@ jobs:
           print(f"POC_FORGED_PRIMARY_STREAMS={json.dumps(forged['primaryStreams'], ensure_ascii=False)}")
           PY
 
-            - name: 初始化同步进度
+      - name: 初始化同步进度
         shell: bash
         env:
           INPUT_SYNC_MODE: ${{ inputs.sync_mode || 'incremental' }}

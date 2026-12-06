@@ -565,6 +565,168 @@ jobs:
           print(f"BOOKFIX_UPDATED={updated} SKIPPED={skipped} FAILED={failed} NO_CREDITS={no_credits}", flush=True)
           PY
 
+
+      - name: 修复 6/6：图书分类回填（NeoDB 数据源）
+        if: always() && inputs.repair == 'true'
+        timeout-minutes: 100
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
+          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
+          python3 - <<'PY'
+          import importlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
+          script_root = os.path.abspath(os.path.join(os.getcwd(), ".."))
+          sys.path.insert(0, runner_root)
+          sys.path.insert(0, script_root)
+          from notionhub_runner.env import apply_service_env
+
+          env = dict(os.environ)
+          apply_service_env(env, "douban")
+          for prefixed, target in (
+              ("READING_AUTHOR_DATA_SOURCE_ID", "AUTHOR_DATA_SOURCE_ID"),
+              ("READING_PUBLISHER_DATA_SOURCE_ID", "PRESS_DATA_SOURCE_ID"),
+          ):
+              if prefixed in env and target not in env:
+                  env[target] = env[prefixed]
+          os.environ.update({k: str(v) for k, v in env.items() if v is not None})
+
+          limit = int(env.get("CATEGORY_LIMIT", "900"))
+          douban2notion = importlib.import_module("douban2notion.douban")
+          from douban2notion.notion_helper import NotionHelper
+
+          nh = NotionHelper(type="book")
+          ds = nh.book_data_source_id
+          cat_ds = getattr(nh, "category_data_source_id", None)
+          # 图书的分类库在配置里是 reading_category_*，映射成无前缀后 CATEGORY_DATA_SOURCE_ID 才能拿到
+          cat_ds = cat_ds or env.get("CATEGORY_DATA_SOURCE_ID")
+          print(f"CATEGORYFIX_ENV book_ds={'<已设置>' if ds else '<空>'} category_ds={'<已设置>' if cat_ds else '<空>'}", flush=True)
+          if not ds or not cat_ds:
+              print("CATEGORYFIX_SKIPPED=missing data source", flush=True)
+              raise SystemExit(0)
+
+          # 分类白名单：NeoDB tags 里能对上「类目」的标签（匹配 tag 本身或其前缀）
+          CATEGORY_WHITELIST = [
+              "小说", "文学", "外国文学", "中国文学", "英国文学", "美国文学", "日本文学", "法国文学",
+              "推理小说", "侦探小说", "悬疑", "科幻", "奇幻", "武侠", "随笔", "散文", "诗歌", "戏剧",
+              "历史", "哲学", "心理学", "社会学", "人类学", "政治学", "经济学", "金融", "商业",
+              "科普", "科学", "数学", "物理", "生物", "计算机", "编程", "互联网", "人工智能",
+              "教育", "成长", "自我管理", "思维", "传记", "回忆录", "艺术", "设计", "音乐", "电影",
+              "宗教", "佛学", "国学", "军事", "法律", "医学", "健康", "育儿", "旅行", "美食", "建筑",
+          ]
+
+          def extract_categories(tags):
+              hits = []
+              for tag in tags or []:
+                  name = tag if isinstance(tag, str) else (tag.get("name") or tag.get("title") or "")
+                  name = name.strip()
+                  if not name or len(name) > 6:
+                      continue
+                  for cat in CATEGORY_WHITELIST:
+                      if name == cat or (len(name) >= 2 and (cat.startswith(name) or name.startswith(cat)) and abs(len(name) - len(cat)) <= 2):
+                          if cat not in hits:
+                              hits.append(cat)
+                          break
+                  if len(hits) >= 4:
+                      break
+              return hits
+
+          def neodb_fetch(douban_url):
+              api = "https://neodb.social/api/catalog/fetch?url=" + urllib.parse.quote(douban_url, safe="")
+              for attempt in range(5):
+                  req = urllib.request.Request(api, headers={"User-Agent": "notionhub-category-fix/1.0"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      if exc.code in (429, 502, 503):
+                          time.sleep(5 * (attempt + 1))
+                          continue
+                      return None
+                  except Exception:
+                      time.sleep(3)
+              return None
+
+          def query_all(ds_id):
+              rows, cursor = [], None
+              while True:
+                  body = {"page_size": 100}
+                  if cursor:
+                      body["start_cursor"] = cursor
+                  payload = nh.query(data_source_id=ds_id, **{"page_size": 100, **({"start_cursor": cursor} if cursor else {})})
+                  rows.extend(payload.get("results", []))
+                  cursor = payload.get("next_cursor")
+                  if not payload.get("has_more"):
+                      return rows
+
+          rows = query_all(ds)
+          print(f"CATEGORYFIX_TOTAL_ROWS={len(rows)}", flush=True)
+
+          pending = []
+          for row in rows:
+              props = row.get("properties", {})
+              rel = props.get("分类") or {}
+              if rel.get("type") == "relation" and rel.get("relation"):
+                  continue
+              url_prop = props.get("豆瓣") or {}
+              douban_url = url_prop.get("url") if url_prop.get("type") == "url" else None
+              title = ""
+              for v in props.values():
+                  if v.get("type") == "title":
+                      title = "".join(t.get("plain_text", "") for t in v.get("title", []))
+                      break
+              if douban_url:
+                  pending.append((row.get("id"), title, douban_url))
+
+          print(f"CATEGORYFIX_PENDING={len(pending)} (limit={limit})", flush=True)
+          targets = pending[:limit]
+
+          updated = empty_tags = failed = skipped = 0
+          for i, (page_id, title, douban_url) in enumerate(targets):
+              progress = f"图书分类回填 [{i + 1}/{len(targets)}] {title}"
+              data = neodb_fetch(douban_url)
+              if not data:
+                  failed += 1
+                  print(f"{progress}: ❌ NeoDB 无数据", flush=True)
+                  time.sleep(1.2)
+                  continue
+              categories = extract_categories(data.get("tags"))
+              if not categories:
+                  empty_tags += 1
+                  print(f"{progress}: 跳过，NeoDB tags 无类目（tags={str(data.get('tags'))[:80]}）", flush=True)
+                  time.sleep(1.2)
+                  continue
+              relation_ids = []
+              for cat in categories:
+                  rid = douban2notion.get_title_relation_id(nh, cat_ds, cat, douban2notion.TAG_ICON_URL)
+                  if rid:
+                      relation_ids.append(rid)
+              if not relation_ids:
+                  skipped += 1
+                  time.sleep(1.2)
+                  continue
+              try:
+                  nh.update_page(page_id=page_id, properties={"分类": {"relation": [{"id": rid} for rid in relation_ids]}})
+                  updated += 1
+                  print(f"{progress}: ✅ {', '.join(categories)}", flush=True)
+              except Exception as e:
+                  failed += 1
+                  print(f"{progress}: ❌ 更新失败 {e}", flush=True)
+              time.sleep(1.2)
+
+          print(f"CATEGORYFIX_UPDATED={updated} EMPTY_TAGS={empty_tags} FAILED={failed} SKIPPED={skipped}", flush=True)
+          PY
+
       - name: 核验 Notion 数据质量
         if: always() && inputs.verify == 'true'
         shell: bash

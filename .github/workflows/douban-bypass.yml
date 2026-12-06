@@ -147,6 +147,36 @@ jobs:
           } >> "$GITHUB_ENV"
           printf '{}' > "$SYNC_POLICY_STATE_PATH"
 
+          # 付费模板的日期/作者/出版社库是「无前缀」命名，
+          # 把 BOOK_* / MOVIE_* 别名到无前缀，供同步进程实时读取。
+          python3 - <<'PY'
+          import json
+          import os
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          notion_data = config.get("DOUBAN_NOTION_DATA", {})
+          if isinstance(notion_data, str):
+              try:
+                  notion_data = json.loads(notion_data)
+              except Exception:
+                  notion_data = {}
+
+          mapping = {}
+          for key, value in notion_data.items():
+              upper = key.upper()
+              for prefix in ("BOOK_", "MOVIE_"):
+                  for period in ("DAY", "WEEK", "MONTH", "YEAR", "PRESS", "AUTHOR", "CATEGORY"):
+                      if upper.startswith(f"{prefix}{period}_"):
+                          target = upper.replace(f"{prefix}{period}_", f"{period}_", 1)
+                          if target not in os.environ:
+                              mapping[target] = str(value)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              for k, v in mapping.items():
+                  handle.write(f"{k}={v}\n")
+          print(f"DATE_ALIAS_ADDED={len(mapping)} " + ",".join(sorted(mapping)[:12]))
+          PY
+
+
       - name: 验证权益与条数上限（由 runner 自身的策略模块判定）
         shell: bash
         run: |

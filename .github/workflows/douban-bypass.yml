@@ -207,43 +207,6 @@ jobs:
           cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job podcast
 
-      - name: 补齐封面与演职员统计（付费版修复模块）
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
-          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
-          python3 - <<'PY'
-          import os
-          import shlex
-          import sys
-
-          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
-          sys.path.insert(0, runner_root)
-          from notionhub_runner.env import apply_service_env
-
-          env = dict(os.environ)
-          apply_service_env(env, "douban")
-          for key in ("NOTION_TOKEN", "NOTION_DATA", "MOVIE_DATA_SOURCE_ID",
-                      "BOOK_DATA_SOURCE_ID", "DOUBAN", "DOUBAN_API_TOKEN",
-                      "ACTIVATION_CODE", "DOUBAN_NAME", "DOUBAN_UID"):
-              print(f"FIXER_ENV_{key}={'<已设置>' if env.get(key) else '<空>'}")
-          with open("/tmp/runner_env.sh", "w", encoding="utf-8") as handle:
-              for key, value in env.items():
-                  if value is None:
-                      continue
-                  handle.write(f"export {key}={shlex.quote(str(value))}\n")
-          print(f"FIXER_ENV_VARS={len(env)}")
-          PY
-          set -a
-          . /tmp/runner_env.sh
-          set +a
-          for SCRIPT in ensure_database_covers fix_missing_credits fix_broken_images; do
-            echo "===== $SCRIPT ====="
-            python3 "$SCRIPT.py" 2>&1 | tail -40 || echo "（$SCRIPT 非零退出，继续）"
-          done
-
       - name: 修复 Notion 数据（补齐封面属性 / 演职员 / 日期关系）
         if: always()
         shell: bash

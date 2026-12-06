@@ -437,11 +437,13 @@ jobs:
           cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
           export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
           python3 - <<'PY'
+
           import importlib
           import json
           import os
           import re
           import sys
+          import time
 
           runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
           script_root = os.path.abspath(os.path.join(os.getcwd(), ".."))
@@ -467,7 +469,6 @@ jobs:
 
           limit = int(env.get("BOOK_CREDIT_LIMIT", "900"))
           douban2notion = importlib.import_module("douban2notion.douban")
-          notion_helper_mod = importlib.import_module("douban2notion.notion_helper")
           from douban2notion.notion_helper import NotionHelper
 
           nh = NotionHelper(type="book")
@@ -477,20 +478,34 @@ jobs:
           if not nh.author_data_source_id:
               print("BOOKFIX_ERROR=未找到 AUTHOR_DATA_SOURCE_ID", flush=True)
               raise SystemExit(0)
+          if not nh.publisher_data_source_id:
+              print("BOOKFIX_ERROR=未找到 PRESS_DATA_SOURCE_ID", flush=True)
+              raise SystemExit(0)
+
+          # 关键：作者/出版社库可能没有「豆瓣」URL 属性（电影演员库有，图书侧模板没有）。
+          # get_or_create_person 会用 {"property": "豆瓣", "url": ...} 查询并在建页时写该属性，
+          # 缺属性时每个作者都报 Could not find property with name or id: 豆瓣。
+          # 付费脚本对演员库的解法就是 update_person_database（补建豆瓣 url 属性），这里照做。
+          for label, ds in (("作者", nh.author_data_source_id), ("出版社", nh.publisher_data_source_id)):
+              try:
+                  added = nh.update_person_database(ds)
+                  print(f"BOOKFIX_PERSON_SCHEMA[{label}] ensured", flush=True)
+              except Exception as e:
+                  print(f"BOOKFIX_PERSON_SCHEMA[{label}] WARN: {e}", flush=True)
 
           def relation_ids(prop):
               if not prop or prop.get("type") != "relation":
                   return []
               return [r.get("id") for r in prop.get("relation", [])]
 
-          # 查询 作者/出版社 为空的图书
+          # 查询 作者 或 出版社 为空的图书
           filter_obj = {
-              "and": [
+              "or": [
                   {"property": "作者", "relation": {"is_empty": True}},
                   {"property": "出版社", "relation": {"is_empty": True}},
               ]
           }
-          print("BOOKFIX: 查询作者和出版社均为空的图书...", flush=True)
+          print("BOOKFIX: 查询作者或出版社为空的图书...", flush=True)
           results, cursor = [], None
           while True:
               kwargs = {"data_source_id": nh.book_data_source_id, "filter": filter_obj, "page_size": 100}
@@ -506,6 +521,23 @@ jobs:
           print(f"BOOKFIX_MISSING={total_missing}", flush=True)
           targets = results[:limit]
           print(f"BOOKFIX_TARGETS={len(targets)} (limit={limit})", flush=True)
+
+          FRODO_HEADERS = {
+              "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.16(0x18001023) NetType/WIFI Language/zh_CN",
+              "Referer": "https://servicewechat.com/wx2f9b06c1de1ccfca/84/page-frame.html",
+          }
+
+          def frodo_book(douban_id):
+              import requests
+              url = f"https://frodo.douban.com/api/v2/book/{douban_id}"
+              try:
+                  resp = requests.get(url, params={"apiKey": "0ac44ae016490db2204ce0a042db2916"},
+                                      headers=FRODO_HEADERS, timeout=(10, 30))
+                  if resp.ok:
+                      return resp.json()
+              except Exception:
+                  pass
+              return None
 
           updated = skipped = failed = no_credits = 0
           for i, page in enumerate(targets):
@@ -525,46 +557,74 @@ jobs:
                   continue
               douban_id = m.group(1)
 
-              try:
-                  credits = douban2notion.get_book_credits(douban_id)
-              except Exception as e:
-                  print(f"{progress}: ❌ 获取作者失败 {e}", flush=True)
-                  failed += 1
-                  continue
-
               update_props = {}
-              authors = [x for x in (credits or []) if x.get("category") == "作者"]
-              if authors:
-                  try:
-                      ids = douban2notion.build_person_relations_from_douban(
-                          authors, nh.author_data_source_id, nh
-                      )
-                      if ids:
-                          update_props["作者"] = {"relation": [{"id": pid} for pid in ids]}
-                  except Exception as e:
-                      print(f"{progress}: ❌ 创建作者关联失败 {e}", flush=True)
-              elif not credits:
-                  no_credits += 1
 
+              # ---- 作者：get_book_credits（与付费脚本建行分支同一数据源） ----
+              if not relation_ids(props.get("作者")):
+                  try:
+                      credits = douban2notion.get_book_credits(douban_id)
+                  except Exception as e:
+                      print(f"{progress}: ❌ 获取作者失败 {e}", flush=True)
+                      credits = []
+                      failed += 0
+                  authors = [x for x in (credits or []) if x.get("category") == "作者"]
+                  if authors:
+                      try:
+                          ids = douban2notion.build_person_relations_from_douban(
+                              authors, nh.author_data_source_id, nh
+                          )
+                          if ids:
+                              update_props["作者"] = {"relation": [{"id": pid} for pid in ids]}
+                      except Exception as e:
+                          print(f"{progress}: ❌ 创建作者关联失败 {e}", flush=True)
+
+              # ---- 出版社：frodo 图书详情的 press 字段（list[str]） ----
               if not update_props.get("作者") and not relation_ids(props.get("作者")):
-                  # credits 里没有作者时，回退用建行分支的逻辑：subject.author
-                  skipped += 1
-                  continue
+                  # credits 没给作者时，回退用 subject.author（建行分支同款逻辑）
+                  detail = frodo_book(douban_id)
+                  if detail:
+                      for name in [x.strip() for x in (detail.get("author") or []) if x.strip()][:5]:
+                          rid = douban2notion.get_title_relation_id(
+                              nh, nh.author_data_source_id, name, douban2notion.USER_ICON_URL
+                          )
+                          if rid:
+                              update_props.setdefault("作者", {"relation": []})["relation"].append({"id": rid})
+                  if not relation_ids(props.get("出版社")) and detail:
+                      for name in [x.strip() for x in (detail.get("press") or []) if x.strip()]:
+                          rid = douban2notion.get_title_relation_id(
+                              nh, nh.publisher_data_source_id, name, douban2notion.USER_ICON_URL
+                          )
+                          if rid:
+                              update_props.setdefault("出版社", {"relation": []})["relation"].append({"id": rid})
+              elif not relation_ids(props.get("出版社")):
+                  detail = frodo_book(douban_id)
+                  if detail:
+                      for name in [x.strip() for x in (detail.get("press") or []) if x.strip()]:
+                          rid = douban2notion.get_title_relation_id(
+                              nh, nh.publisher_data_source_id, name, douban2notion.USER_ICON_URL
+                          )
+                          if rid:
+                              update_props.setdefault("出版社", {"relation": []})["relation"].append({"id": rid})
 
               if update_props:
                   try:
                       nh.update_page(page_id=page.get("id"), properties=update_props)
                       updated += 1
-                      print(f"{progress}: ✅ 已更新 作者={', '.join(a.get('name', '') for a in authors[:3])}", flush=True)
+                      names = []
+                      for k in ("作者", "出版社"):
+                          if k in update_props:
+                              names.append(k)
+                      print(f"{progress}: ✅ 已更新 {' + '.join(names)}", flush=True)
                   except Exception as e:
                       failed += 1
                       print(f"{progress}: ❌ 更新失败 {e}", flush=True)
               else:
                   skipped += 1
 
+              time.sleep(1.0)
+
           print(f"BOOKFIX_UPDATED={updated} SKIPPED={skipped} FAILED={failed} NO_CREDITS={no_credits}", flush=True)
           PY
-
 
       - name: 修复 6/6：图书分类回填（NeoDB 数据源）
         if: always() && inputs.repair == 'true'

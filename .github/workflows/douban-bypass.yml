@@ -207,7 +207,7 @@ jobs:
           cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job podcast
 
-      - name: 修复 Notion 数据（补齐封面属性 / 演职员 / 日期关系）
+      - name: 修复 1/4：补齐模板属性（封面等）
         if: always()
         shell: bash
         run: |
@@ -215,9 +215,7 @@ jobs:
           cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
           export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
           python3 - <<'PY'
-          import importlib
           import os
-          import subprocess
           import sys
 
           runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
@@ -229,10 +227,6 @@ jobs:
 
           env = dict(os.environ)
           apply_service_env(env, "douban")
-
-          # NotionHelper 通过 os.getenv 实时读取，因此必须写回真实环境，
-          # 否则 in-process 调用拿到的 data_source_id 全是 None。
-          # 另外补齐付费模板里「无前缀」的日期库 id（DAY/WEEK/MONTH/YEAR）。
           for period in ("DAY", "WEEK", "MONTH", "YEAR"):
               for prefix in ("MOVIE_", "BOOK_", "MUSIC_", "GAME_", "PODCAST_", "STAGE_", "READING_"):
                   for suffix in ("_DATA_SOURCE_ID", "_DATABASE_ID"):
@@ -242,13 +236,6 @@ jobs:
                           break
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
-          for key in ("NOTION_TOKEN", "NOTION_DATA", "MOVIE_DATA_SOURCE_ID",
-                      "BOOK_DATA_SOURCE_ID", "DOUBAN", "DOUBAN_API_TOKEN",
-                      "ACTIVATION_CODE", "DOUBAN_NAME", "DOUBAN_UID",
-                      "DAY_DATA_SOURCE_ID", "CATEGORY_DATA_SOURCE_ID"):
-              print(f"FIXER_ENV_{key}={'<已设置>' if env.get(key) else '<空>'}", flush=True)
-
-          # 1) 确保模板具备「封面」等属性（付费版 schema ensure）
           try:
               from douban2notion.notion_helper import NotionHelper
               for kind in ("movie", "book"):
@@ -261,53 +248,148 @@ jobs:
                       print(f"SCHEMA_ENSURE_{kind}_{method}=ok", flush=True)
           except Exception as exc:
               print(f"SCHEMA_ENSURE_ERROR={exc}", flush=True)
+          PY
 
-          # 2) 演职员回填：给 Douban 请求设上限，避免触发豆瓣风控
+      - name: 修复 2/4：演职员回填（限条数，防豆瓣风控）
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
+          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
+          python3 - <<'PY'
+          import importlib
+          import os
+          import sys
+
+          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
+          script_root = os.path.abspath(os.path.join(os.getcwd(), ".."))
+          sys.path.insert(0, runner_root)
+          sys.path.insert(0, script_root)
+          from notionhub_runner.env import apply_service_env
+
+          env = dict(os.environ)
+          apply_service_env(env, "douban")
+          os.environ.update({k: str(v) for k, v in env.items() if v is not None})
+
           limit = int(env.get("CREDIT_LIMIT", "300"))
-          try:
-              module = importlib.import_module("douban2notion.fix_missing_credits")
-              original = module.NotionHelper.query
-              state = {"used": 0}
+          module = importlib.import_module("douban2notion.fix_missing_credits")
+          original = module.NotionHelper.query
+          state = {"used": 0}
 
-              def limited_query(self, *args, **kwargs):
-                  response = original(self, *args, **kwargs)
-                  results = response.get("results", [])
-                  remaining = limit - state["used"]
-                  if remaining <= 0:
-                      response = dict(response)
-                      response["results"] = []
-                      response["has_more"] = False
-                      response.pop("next_cursor", None)
-                      return response
-                  if len(results) > remaining:
-                      response = dict(response)
-                      response["results"] = results[:remaining]
-                      response["has_more"] = False
-                      response.pop("next_cursor", None)
-                  state["used"] += len(response.get("results", []))
+          def limited_query(self, *args, **kwargs):
+              response = original(self, *args, **kwargs)
+              results = response.get("results", [])
+              remaining = limit - state["used"]
+              if remaining <= 0:
+                  response = dict(response)
+                  response["results"] = []
+                  response["has_more"] = False
+                  response.pop("next_cursor", None)
                   return response
+              if len(results) > remaining:
+                  response = dict(response)
+                  response["results"] = results[:remaining]
+                  response["has_more"] = False
+                  response.pop("next_cursor", None)
+              state["used"] += len(response.get("results", []))
+              return response
 
-              module.NotionHelper.query = limited_query
+          module.NotionHelper.query = limited_query
+          try:
               module.main()
-              print(f"CREDITS_BACKFILLED={state['used']} (limit={limit})", flush=True)
           except SystemExit as exc:
               print(f"CREDITS_EXIT={exc}", flush=True)
           except Exception as exc:
               print(f"CREDITS_ERROR={exc}", flush=True)
+          print(f"CREDITS_BACKFILLED={state['used']} (limit={limit})", flush=True)
+          PY
 
-          # 3) 其余修复模块：日期关系、封面/图标外链转存、损坏图片
-          for script in ("fix_missing_date_relations", "ensure_database_covers", "fix_broken_images"):
-              print(f"===== {script} =====", flush=True)
-              proc = subprocess.run(
-                  [sys.executable, f"{script}.py"],
-                  env=env, capture_output=True, text=True, timeout=3600,
-              )
-              tail = (proc.stdout or "")[-3000:]
-              if tail.strip():
-                  print(tail, flush=True)
-              if proc.stderr:
-                  print((proc.stderr or "")[-1500:], flush=True)
-              print(f"{script}_EXIT={proc.returncode}", flush=True)
+      - name: 修复 3/4：日期关系（限条数）
+        if: always()
+        timeout-minutes: 40
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
+          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
+          python3 - <<'PY'
+          import importlib
+          import os
+          import sys
+
+          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
+          script_root = os.path.abspath(os.path.join(os.getcwd(), ".."))
+          sys.path.insert(0, runner_root)
+          sys.path.insert(0, script_root)
+          from notionhub_runner.env import apply_service_env
+
+          env = dict(os.environ)
+          apply_service_env(env, "douban")
+          for period in ("DAY", "WEEK", "MONTH", "YEAR"):
+              for prefix in ("MOVIE_", "BOOK_", "MUSIC_", "GAME_", "PODCAST_", "STAGE_", "READING_"):
+                  for suffix in ("_DATA_SOURCE_ID", "_DATABASE_ID"):
+                      source = f"{prefix}{period}{suffix}"
+                      if source in env and f"{period}{suffix}" not in env:
+                          env[f"{period}{suffix}"] = env[source]
+                          break
+          os.environ.update({k: str(v) for k, v in env.items() if v is not None})
+
+          limit = int(env.get("RELATION_LIMIT", "250"))
+          module = importlib.import_module("douban2notion.fix_missing_date_relations")
+          original = getattr(module.NotionHelper, "query_all", None)
+          if original is not None:
+              def limited_query_all(self, *args, **kwargs):
+                  rows = original(self, *args, **kwargs)
+                  return rows[:limit]
+              module.NotionHelper.query_all = limited_query_all
+          try:
+              module.main()
+          except SystemExit as exc:
+              print(f"RELATIONS_EXIT={exc}", flush=True)
+          except Exception as exc:
+              print(f"RELATIONS_ERROR={exc}", flush=True)
+          print(f"RELATIONS_LIMIT={limit}", flush=True)
+          PY
+
+      - name: 修复 4/4：封面外链转存为 Notion 自有文件（限条数）
+        if: always()
+        timeout-minutes: 40
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
+          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
+          python3 - <<'PY'
+          import importlib
+          import os
+          import sys
+
+          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
+          script_root = os.path.abspath(os.path.join(os.getcwd(), ".."))
+          sys.path.insert(0, runner_root)
+          sys.path.insert(0, script_root)
+          from notionhub_runner.env import apply_service_env
+
+          env = dict(os.environ)
+          apply_service_env(env, "douban")
+          os.environ.update({k: str(v) for k, v in env.items() if v is not None})
+
+          limit = int(env.get("COVER_LIMIT", "250"))
+          module = importlib.import_module("douban2notion.ensure_database_covers")
+          original = getattr(module.NotionHelper, "query_all", None)
+          if original is not None:
+              def limited_query_all(self, *args, **kwargs):
+                  rows = original(self, *args, **kwargs)
+                  return rows[:limit]
+              module.NotionHelper.query_all = limited_query_all
+          try:
+              module.main()
+          except SystemExit as exc:
+              print(f"COVERS_EXIT={exc}", flush=True)
+          except Exception as exc:
+              print(f"COVERS_ERROR={exc}", flush=True)
+          print(f"COVERS_LIMIT={limit}", flush=True)
           PY
 
       - name: 核验 Notion 数据质量

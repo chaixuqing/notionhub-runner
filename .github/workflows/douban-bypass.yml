@@ -43,6 +43,11 @@ on:
         required: false
         default: 'true'
         type: string
+      repair:
+        description: 是否执行数据修复步骤（耗时较长，可单独关闭只做核验）
+        required: false
+        default: 'true'
+        type: string
 
 permissions:
   contents: read
@@ -208,7 +213,7 @@ jobs:
           python -m notionhub_runner sync douban --job podcast
 
       - name: 修复 1/4：补齐模板属性（封面等）
-        if: always()
+        if: always() && inputs.repair == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -251,7 +256,7 @@ jobs:
           PY
 
       - name: 修复 2/4：演职员回填（限条数，防豆瓣风控）
-        if: always()
+        if: always() && inputs.repair == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -306,7 +311,7 @@ jobs:
           PY
 
       - name: 修复 3/4：日期关系（限条数）
-        if: always()
+        if: always() && inputs.repair == 'true'
         timeout-minutes: 40
         shell: bash
         run: |
@@ -353,7 +358,7 @@ jobs:
           PY
 
       - name: 修复 4/4：封面外链转存为 Notion 自有文件（限条数）
-        if: always()
+        if: always() && inputs.repair == 'true'
         timeout-minutes: 40
         shell: bash
         run: |

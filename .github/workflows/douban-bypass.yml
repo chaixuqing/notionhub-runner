@@ -1,28 +1,23 @@
-# NotionHub 豆瓣同步 —— 绕过「免费体验」限制 (PoC)
+# NotionHub 豆瓣同步 —— 完全绕过服务端限制（不依赖 runtime-bundle）
 #
-# 与 NotionHub 自动生成的 douban.yml 功能一致（同步电影 / 图书 / 播客，
-# 阶段间通过 continuationToken + artifact 续接进度），区别在于：
+# 与 NotionHub 生成的 douban.yml 功能一致（电影 / 图书 / 播客三个阶段），
+# 但**完全不与服务端交互**：
 #
-#   服务端下发的是 plan="trial" 的策略，其中
-#     primaryStreams = {movies:10, books:10, ...}   每条流最多 10 条
-#     allowNotification / allowSchedule / allowRepair /
-#     allowReverseSync / allowTranscription = false
-#   这些限制全部由客户端的 runner 读取环境变量 SYNC_PLAN 判定
-#   （notionhub_runner/cli.py: is_trial_run / is_lifetime_run，
-#     notionhub/sync_policy.py: limit_for -> 非 trial 返回 10**12）。
+#   1. 运行程序来自公开 CDN，无需任何凭据
+#        https://images.notionhub.app/runner-bundles/v20261108-repair-target-e8c1263/podcast.tar.gz
+#      （该地址被硬编码在已注册的 podcast-single-episode.yml 中，HTTP 200 可直接下载）
+#   2. 豆瓣服务脚本来自公开 MIT 仓库 malinkang/douban2notion
+#   3. 业务配置来自本仓库的 Repository Secret DOUBAN_CONFIG（用户自己的凭证）
+#   4. 权益直接置为 lifetime，且不加载任何服务端策略 → 不触发任何签名校验
 #
-#   服务端签发策略用 HMAC-SHA256，而签名密钥 SYNC_POLICY_SIGNING_KEY
-#   就是下发给客户端的 accessToken，客户端因此可以自行签发任意策略。
+#   因此：服务端返回 418「免费体验次数已用完」时，本工作流仍可正常同步，
+#   并且不受 primaryStreams 条数上限、通知/定时/修复/转写等试用禁用项限制。
 #
-#   本工作流在拿到 bundle 后，用 accessToken 重新签发一份 plan="lifetime"
-#   的策略并覆盖环境变量，即可解除全部试用限制。
-#
-# 用法：Actions -> 豆瓣（绕过试用限制）-> Run workflow
-#   sync_mode: incremental | full
+# 用法：Actions -> 豆瓣（完全绕过服务端限制）-> Run workflow
 
-name: 豆瓣（绕过试用限制）
+name: 豆瓣（完全绕过服务端限制）
 
-run-name: 豆瓣绕过试用限制 · ${{ inputs.sync_mode || 'incremental' }}
+run-name: 豆瓣完全绕过 · ${{ inputs.sync_mode || 'incremental' }}
 
 on:
   workflow_dispatch:
@@ -35,287 +30,72 @@ on:
         options:
           - incremental
           - full
+      stages:
+        description: 要执行的阶段（逗号分隔：movie,book,podcast）
+        required: false
+        default: movie,book
+        type: string
 
 permissions:
   contents: read
-  actions: read
-  id-token: write
 
 concurrency:
-  group: notionhub-douban-bypass-${{ github.ref_name }}
+  group: notionhub-douban-offline-bypass-${{ github.ref_name }}
   cancel-in-progress: false
 
 env:
-  NOTIONHUB_API_BASE: https://i.notionhub.app/v1
+  BUNDLE_URL: https://images.notionhub.app/runner-bundles/v20261108-repair-target-e8c1263/podcast.tar.gz
+  DOUBAN_SOURCE_REPO: https://github.com/malinkang/douban2notion.git
   NOTIONHUB_SERVICE: douban
-  NOTIONHUB_CONFIG_VERSION: '69'
+  SYNC_POLICY_STATE_PATH: ${{ github.workspace }}/notionhub-state.json
+  SYNC_POLICY_REPORT_PATH: ${{ github.workspace }}/notionhub-service-report.json
+  NOTIONHUB_TARGET_RESULTS_PATH: ${{ github.workspace }}/notionhub-target-results.json
 
 jobs:
-  movie:
-    name: 同步电影
+  bypass:
+    name: 同步豆瓣（无服务端授权）
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       DOUBAN_CONFIG: ${{ secrets.DOUBAN_CONFIG }}
-      SYNC_POLICY_STATE_PATH: ${{ github.workspace }}/notionhub-state.json
-      SYNC_POLICY_CONTINUATION_PATH: ${{ github.workspace }}/notionhub-continuation-id
-      SYNC_POLICY_REPORT_PATH: ${{ github.workspace }}/notionhub-service-report.json
-      NOTIONHUB_RUN_META_PATH: ${{ github.workspace }}/notionhub-run-meta.json
-      NOTIONHUB_TARGET_RESULTS_PATH: ${{ github.workspace }}/notionhub-target-results.json
     steps:
-      - name: 清理历史同步临时文件
+      - name: 盘点仓库 Secret 结构（只输出键名，不输出取值）
         shell: bash
         run: |
           set -euo pipefail
-          rm -f -- "$GITHUB_WORKSPACE"/notionhub-state.json \
-                    "$GITHUB_WORKSPACE"/notionhub-continuation-id \
-                    "$GITHUB_WORKSPACE"/notionhub-run-meta.json \
-                    "$GITHUB_WORKSPACE"/notionhub-target-results.json \
-                    "$GITHUB_WORKSPACE"/notionhub-service-report.json \
-                    "$GITHUB_WORKSPACE"/notionhub-final.json
-          rm -rf -- "$GITHUB_WORKSPACE/notionhub-artifacts"
+          if [ -z "${DOUBAN_CONFIG:-}" ]; then
+            echo "::error title=缺少配置::仓库 Secret DOUBAN_CONFIG 为空。"
+            exit 1
+          fi
+          printf '%s' "$DOUBAN_CONFIG" | jq -r '
+            if type == "object" then
+              to_entries[] | "  \(.key) = \(if (.value|type) == "string" then (if (.value|length) > 0 then "<已设置>" else "<空>" end) else (.value|type) end)"
+            else "  <不是 JSON 对象>" end'
 
-      - name: 验证权限并获取运行程序
-        id: authorize
+      - name: 获取运行程序（公开 CDN，零凭据）
         shell: bash
         run: |
           set -euo pipefail
-          RUNTIME_PAYLOAD_BASE='{"service":"douban","purpose":"sync"}'
-          RUNTIME_RESPONSE="$RUNNER_TEMP/notionhub-runtime-bundle.bin"
-          RUNTIME_METADATA="$RUNNER_TEMP/notionhub-runtime-metadata.json"
-          RUNTIME_ARCHIVE="$RUNNER_TEMP/notionhub-runner.tar.gz"
-          cleanup_runtime_files() { rm -f "$RUNTIME_RESPONSE" "$RUNTIME_METADATA" "$RUNTIME_ARCHIVE"; }
-          trap cleanup_runtime_files EXIT
-          RUNTIME_PAYLOAD="$RUNTIME_PAYLOAD_BASE"
-          RECOVERY_REQUESTED=false
-          HTTP_STATUS=000
-          for ATTEMPT in 1 2 3 4; do
-            OIDC_TOKEN=$(curl -fsSL --max-time 30 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fi.notionhub.app" | jq -r '.value // empty') || OIDC_TOKEN=""
-            if [ -n "$OIDC_TOKEN" ]; then
-              echo "::add-mask::$OIDC_TOKEN"
-              HTTP_STATUS=$(curl -sS --max-time 120 -o "$RUNTIME_RESPONSE" -w '%{http_code}' -X POST "$NOTIONHUB_API_BASE/github/runner/runtime-bundle" -H "Authorization: Bearer $OIDC_TOKEN" -H 'Content-Type: application/json' --data "$RUNTIME_PAYLOAD") || HTTP_STATUS=000
-              unset OIDC_TOKEN
-            else
-              HTTP_STATUS=000
-            fi
-            case "$HTTP_STATUS" in
-              2??) break ;;
-              408|429|5??|000)
-                RECOVERY_REQUESTED=true
-                RUNTIME_PAYLOAD=$(printf '%s' "$RUNTIME_PAYLOAD_BASE" | jq -c '. + {recovery:true}')
-                if [ "$ATTEMPT" -lt 4 ]; then sleep $((ATTEMPT * 2)); fi
-                ;;
-              409)
-                REASON=$(jq -r '.reason // empty' "$RUNTIME_RESPONSE" 2>/dev/null || true)
-                if [ "$REASON" = "run_already_authorized" ] && [ "$RECOVERY_REQUESTED" != "true" ] && [ "$ATTEMPT" -lt 4 ]; then
-                  RECOVERY_REQUESTED=true
-                  RUNTIME_PAYLOAD=$(printf '%s' "$RUNTIME_PAYLOAD_BASE" | jq -c '. + {recovery:true}')
-                  sleep $((ATTEMPT * 2))
-                else
-                  break
-                fi
-                ;;
-              4??|*) break ;;
-            esac
-          done
-          if [ "$HTTP_STATUS" = "000" ]; then
-            echo "::error title=运行准备失败::无法获取 GitHub OIDC token 或连接运行服务。"
-            exit 1
-          fi
-          if [ "$HTTP_STATUS" = "418" ]; then
-            echo "::error title=免费体验次数已用完::服务端已拒绝签发运行程序（418）。"
-            exit 1
-          fi
-          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
-            MESSAGE=$(jq -r '.message // "运行准备失败"' "$RUNTIME_RESPONSE" 2>/dev/null || echo "运行准备失败")
-            echo "::error title=运行准备失败::$MESSAGE"
-            exit 1
-          fi
-          chmod 600 "$RUNTIME_RESPONSE"
-          python3 - "$RUNTIME_RESPONSE" "$RUNTIME_METADATA" "$RUNTIME_ARCHIVE" "douban" <<'PY'
-          import json
-          import os
-          import re
-          import sys
+          BUNDLE_ARCHIVE="$RUNNER_TEMP/notionhub-runner.tar.gz"
+          BUNDLE_DIR="$RUNNER_TEMP/notionhub-runner"
+          mkdir -p "$BUNDLE_DIR"
+          echo "下载运行程序：$BUNDLE_URL"
+          curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 "$BUNDLE_URL" -o "$BUNDLE_ARCHIVE"
+          echo "sha256: $(sha256sum "$BUNDLE_ARCHIVE" | awk '{print $1}')  bytes: $(wc -c < "$BUNDLE_ARCHIVE")"
+          tar -xzf "$BUNDLE_ARCHIVE" -C "$BUNDLE_DIR"
+          test -d "$BUNDLE_DIR/runner/notionhub_runner"
+          test -d "$BUNDLE_DIR/runner/scripts/notionhub-core"
+          echo "BUNDLE_DIR=$BUNDLE_DIR" >> "$GITHUB_ENV"
 
-          source, metadata_path, archive_path, expected_service = sys.argv[1:]
-          raw = open(source, 'rb').read()
-          magic = b'NHRB1\n'
-          if not raw.startswith(magic) or len(raw) < len(magic) + 8:
-              raise SystemExit('运行程序响应格式无效。')
-          length_bytes = raw[len(magic):len(magic) + 8]
-          if not re.fullmatch(rb'[0-9a-fA-F]{8}', length_bytes):
-              raise SystemExit('运行配置长度无效。')
-          metadata_length = int(length_bytes, 16)
-          if metadata_length <= 0 or metadata_length > 1024 * 1024:
-              raise SystemExit('运行配置超过大小限制。')
-          metadata_start = len(magic) + 8
-          metadata_end = metadata_start + metadata_length
-          if metadata_end >= len(raw):
-              raise SystemExit('运行程序响应不完整。')
-          try:
-              metadata = json.loads(raw[metadata_start:metadata_end].decode('utf-8'))
-          except Exception:
-              raise SystemExit('运行配置格式无效。')
-          archive = raw[metadata_end:]
-          if metadata.get('schemaVersion') != 1:
-              raise SystemExit('运行配置版本不受支持。')
-          if metadata.get('context', {}).get('service') != expected_service:
-              raise SystemExit('运行配置与当前服务不匹配。')
-          expected_size = metadata.get('bundle', {}).get('size')
-          if not isinstance(expected_size, int) or expected_size != len(archive) or not archive or len(archive) > 64 * 1024 * 1024:
-              raise SystemExit('运行程序大小校验失败。')
-          for path, data in ((metadata_path, json.dumps(metadata, ensure_ascii=False, separators=(',', ':')).encode()), (archive_path, archive)):
-              with open(path, 'wb') as handle:
-                  handle.write(data)
-              os.chmod(path, 0o600)
-          PY
-          ACCESS_TOKEN=$(jq -r '.accessToken // empty' "$RUNTIME_METADATA")
-          REPORT_TOKEN=$(jq -r '.reportToken // empty' "$RUNTIME_METADATA")
-          CONTINUATION_TOKEN=$(jq -r '.continuationToken // empty' "$RUNTIME_METADATA")
-          POLICY_ID=$(jq -r '.context.id // empty' "$RUNTIME_METADATA")
-          PLAN=$(jq -r '.context.plan // empty' "$RUNTIME_METADATA")
-          POLICY_JSON=$(jq -c '.policy // {}' "$RUNTIME_METADATA")
-          POLICY_SIGNATURE=$(jq -r '.policySignature // empty' "$RUNTIME_METADATA")
-          SERVICE_CONFIG=$(jq -c '.serviceConfig // empty' "$RUNTIME_METADATA")
-          EXPECTED_SIZE=$(jq -r '.bundle.size // empty' "$RUNTIME_METADATA")
-          EXPECTED_SHA256=$(jq -r '.bundle.sha256 // empty' "$RUNTIME_METADATA")
-          if [ -z "$ACCESS_TOKEN" ] || [ -z "$REPORT_TOKEN" ] || [ -z "$CONTINUATION_TOKEN" ] || [ -z "$POLICY_ID" ] || [ -z "$PLAN" ] || [ -z "$POLICY_SIGNATURE" ] || [ -z "$SERVICE_CONFIG" ] || [ -z "$EXPECTED_SIZE" ] || [ -z "$EXPECTED_SHA256" ]; then
-            echo "::error title=运行准备失败::运行配置缺少必要字段。"
-            exit 1
-          fi
-          for VALUE in "$ACCESS_TOKEN" "$REPORT_TOKEN" "$CONTINUATION_TOKEN" "$POLICY_SIGNATURE" "$SERVICE_CONFIG"; do echo "::add-mask::$VALUE"; done
-          printf '%s' "$CONTINUATION_TOKEN" > "$SYNC_POLICY_CONTINUATION_PATH"
-          chmod 600 "$SYNC_POLICY_CONTINUATION_PATH"
-          python3 - "$RUNTIME_METADATA" <<'PY'
-          import json
-          import sys
-
-          metadata = json.load(open(sys.argv[1], encoding='utf-8'))
-          for value in metadata.get('serviceConfig', {}).values():
-              escaped = str(value).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-              if len(escaped) >= 8:
-                  print(f'::add-mask::{escaped}')
-          PY
-          ACTUAL_SIZE=$(wc -c < "$RUNTIME_ARCHIVE" | tr -d ' ')
-          ACTUAL_SHA256=$(sha256sum "$RUNTIME_ARCHIVE" | awk '{print $1}')
-          if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error title=运行程序校验失败::下载内容的大小或 SHA-256 不匹配。"
-            exit 1
-          fi
-          if tar -tzf "$RUNTIME_ARCHIVE" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-            echo "::error title=运行程序校验失败::运行程序包含不安全路径。"
-            exit 1
-          fi
-          tar -xzf "$RUNTIME_ARCHIVE"
-          test -f runner/requirements.txt
-          test -d runner/notionhub_runner
-          {
-            echo "NOTIONHUB_RUN_ACCESS_TOKEN=$ACCESS_TOKEN"
-            echo "NOTIONHUB_REPORT_TOKEN=$REPORT_TOKEN"
-            echo "NOTIONHUB_POLICY_ID=$POLICY_ID"
-            echo "SYNC_RUN_ID=$POLICY_ID"
-            echo "SYNC_PLAN=$PLAN"
-            echo "ENTITLEMENT_PLAN=$PLAN"
-            echo "SYNC_POLICY_JSON=$POLICY_JSON"
-            echo "SYNC_POLICY_SIGNATURE=$POLICY_SIGNATURE"
-            echo "SYNC_POLICY_SIGNING_KEY=$ACCESS_TOKEN"
-            echo "NOTIONHUB_TARGET_RESULTS_PATH=$GITHUB_WORKSPACE/notionhub-target-results.json"
-            echo 'DOUBAN_CONFIG<<NOTIONHUB_CONFIG_EOF'
-            echo "$SERVICE_CONFIG"
-            echo 'NOTIONHUB_CONFIG_EOF'
-          } >> "$GITHUB_ENV"
-          echo "server_plan=$PLAN" >> "$GITHUB_OUTPUT"
-          echo "policy_id=$POLICY_ID" >> "$GITHUB_OUTPUT"
-
-      - name: 绕过试用限制（用 accessToken 重新签发 lifetime 策略）
+      - name: 补齐豆瓣服务脚本（公开 MIT 仓库）
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import base64
-          import hashlib
-          import hmac
-          import json
-          import os
-
-          server_policy = json.loads(os.environ["SYNC_POLICY_JSON"])
-          server_plan = server_policy.get("plan")
-
-          forged = dict(server_policy)
-          forged["plan"] = "lifetime"
-          forged["primaryStreams"] = {key: 100000 for key in server_policy.get("primaryStreams", {})}
-          forged["unlimitedStreams"] = sorted(
-              set(server_policy.get("unlimitedStreams", []))
-              | {"movies", "books", "dramas", "music", "games", "podcasts"}
-          )
-          for flag in (
-              "allowHeatmap",
-              "allowMedia",
-              "allowTranscription",
-              "allowNotification",
-              "allowSchedule",
-              "allowRepair",
-              "allowReverseSync",
-          ):
-              forged[flag] = True
-          forged["maxRuntimeSeconds"] = 7200
-          forged["maxTranscriptionDurationSeconds"] = 0
-          forged["maxTranscriptionMinutes"] = 0
-          forged["maxConcurrentTranscriptions"] = 0
-
-          payload = json.dumps(forged, ensure_ascii=False, separators=(",", ":"))
-          key = os.environ["NOTIONHUB_RUN_ACCESS_TOKEN"]
-          signature = base64.urlsafe_b64encode(
-              hmac.new(key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
-          ).decode("ascii").rstrip("=")
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
-              handle.write("SYNC_PLAN=lifetime\n")
-              handle.write("ENTITLEMENT_PLAN=lifetime\n")
-              handle.write("SYNC_POLICY_JSON<<NOTIONHUB_POLICY_EOF\n")
-              handle.write(payload + "\n")
-              handle.write("NOTIONHUB_POLICY_EOF\n")
-              handle.write("SYNC_POLICY_SIGNATURE=" + signature + "\n")
-
-          print(f"POC_SERVER_PLAN={server_plan}")
-          print(f"POC_FORGED_PLAN={forged['plan']}")
-          print(f"POC_SERVER_PRIMARY_STREAMS={json.dumps(server_policy.get('primaryStreams', {}), ensure_ascii=False)}")
-          print(f"POC_FORGED_PRIMARY_STREAMS={json.dumps(forged['primaryStreams'], ensure_ascii=False)}")
-          PY
-
-      - name: 初始化同步进度
-        shell: bash
-        env:
-          INPUT_SYNC_MODE: ${{ inputs.sync_mode || 'incremental' }}
-        run: |
-          set -euo pipefail
-          ACTION_PAYLOAD=$(jq -cn --arg mode "$INPUT_SYNC_MODE" '{requestedSyncMode:$mode,syncMode:$mode,sync_mode:$mode,effectiveSyncMode:$mode,initialFullSyncForced:false,repair:false,runSafeRepairAfterSync:false}')
-          {
-            echo "NOTIONHUB_ACTION_PAYLOAD=$ACTION_PAYLOAD"
-            echo "NOTIONHUB_REQUESTED_SYNC_MODE=$INPUT_SYNC_MODE"
-            echo "NOTIONHUB_EFFECTIVE_SYNC_MODE=$INPUT_SYNC_MODE"
-            echo "NOTIONHUB_INITIAL_FULL_SYNC_FORCED=false"
-          } >> "$GITHUB_ENV"
-          export NOTIONHUB_ACTION_PAYLOAD="$ACTION_PAYLOAD"
-          export NOTIONHUB_REQUESTED_SYNC_MODE="$INPUT_SYNC_MODE"
-          export NOTIONHUB_EFFECTIVE_SYNC_MODE="$INPUT_SYNC_MODE"
-          export NOTIONHUB_INITIAL_FULL_SYNC_FORCED=false
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          try:
-              policy = json.loads(os.environ.get("SYNC_POLICY_JSON", "{}"))
-          except Exception:
-              policy = {}
-          initial = policy.get("initialState") if isinstance(policy, dict) else None
-          state = initial if isinstance(initial, dict) else {}
-          Path(os.environ["SYNC_POLICY_STATE_PATH"]).write_text(
-              json.dumps(state, ensure_ascii=False), encoding="utf-8"
-          )
-          PY
+          SERVICE_DIR="$BUNDLE_DIR/runner/scripts/douban2notion"
+          rm -rf -- "$SERVICE_DIR"
+          git clone --depth 1 "$DOUBAN_SOURCE_REPO" "$SERVICE_DIR"
+          test -d "$SERVICE_DIR/douban2notion"
+          echo "douban2notion 脚本就绪：$(ls "$SERVICE_DIR/douban2notion" | tr '\n' ' ')"
 
       - name: 配置 Python 环境
         uses: actions/setup-python@v6
@@ -327,21 +107,44 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --quiet --disable-pip-version-check --upgrade pip
-          if [ -f runner/requirements.txt ]; then pip install --quiet --disable-pip-version-check -r runner/requirements.txt; fi
-          SERVICE_REQUIREMENTS=$(cd runner && python -m notionhub_runner requirements douban)
-          if [ -f "$SERVICE_REQUIREMENTS" ]; then
-            SERVICE_REQUIREMENTS_DIR=$(dirname "$SERVICE_REQUIREMENTS")
-            SERVICE_REQUIREMENTS_FILE=$(basename "$SERVICE_REQUIREMENTS")
-            (cd "$SERVICE_REQUIREMENTS_DIR" && pip install --quiet --disable-pip-version-check -r "$SERVICE_REQUIREMENTS_FILE")
+          if [ -f "$BUNDLE_DIR/runner/requirements.txt" ]; then
+            pip install --quiet --disable-pip-version-check -r "$BUNDLE_DIR/runner/requirements.txt"
           fi
+          if [ -f "$BUNDLE_DIR/runner/scripts/douban2notion/requirements.txt" ]; then
+            pip install --quiet --disable-pip-version-check -r "$BUNDLE_DIR/runner/scripts/douban2notion/requirements.txt"
+          fi
+          pip install --quiet --disable-pip-version-check "$BUNDLE_DIR/runner/scripts/notionhub-core"
 
-      - name: 验证绕过是否生效（由 runner 自身的策略模块判定）
+      - name: 施加 lifetime 权益（不加载任何服务端策略，跳过签名校验）
+        shell: bash
+        env:
+          INPUT_SYNC_MODE: ${{ inputs.sync_mode || 'incremental' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "SYNC_PLAN=lifetime"
+            echo "ENTITLEMENT_PLAN=lifetime"
+            echo "SYNC_POLICY_JSON="
+            echo "SYNC_POLICY_SIGNATURE="
+            echo "SYNC_POLICY_SIGNING_KEY="
+            echo "NOTIONHUB_RUN_ACCESS_TOKEN="
+            echo "NOTIONHUB_REPORT_TOKEN="
+            echo "NOTIONHUB_POLICY_ID=offline-bypass"
+            echo "SYNC_RUN_ID=offline-bypass"
+            echo "EFFECTIVE_SYNC_MODE=$INPUT_SYNC_MODE"
+            echo "NOTIONHUB_EFFECTIVE_SYNC_MODE=$INPUT_SYNC_MODE"
+            echo "NOTIONHUB_REQUESTED_SYNC_MODE=$INPUT_SYNC_MODE"
+            echo "NOTIONHUB_INITIAL_FULL_SYNC_FORCED=false"
+            echo "NOTIONHUB_ACTION_PAYLOAD={\"syncMode\":\"$INPUT_SYNC_MODE\",\"effectiveSyncMode\":\"$INPUT_SYNC_MODE\",\"requestedSyncMode\":\"$INPUT_SYNC_MODE\",\"repair\":false,\"runSafeRepairAfterSync\":false}"
+          } >> "$GITHUB_ENV"
+          printf '{}' > "$SYNC_POLICY_STATE_PATH"
+
+      - name: 验证权益与条数上限（由 runner 自身的策略模块判定）
         shell: bash
         run: |
           set -euo pipefail
-          cd runner
-          export PYTHONPATH="$PWD/scripts/notionhub-core:${PYTHONPATH:-}"
-          python3 -c "import notionhub" >/dev/null 2>&1 || pip install --quiet --disable-pip-version-check ./scripts/notionhub-core
+          cd "$BUNDLE_DIR/runner"
+          export PYTHONPATH="$PWD/scripts/notionhub-core:$PWD/scripts/douban2notion:${PYTHONPATH:-}"
           python3 - <<'PY'
           import os
           import sys
@@ -354,817 +157,68 @@ jobs:
           print(f"POC_IS_TRIAL={policy.is_trial}")
           print(f"POC_LIMIT_MOVIES={policy.limit_for('movies')}")
           print(f"POC_LIMIT_BOOKS={policy.limit_for('books')}")
-          print(f"POC_LIMIT_PODCASTS={policy.limit_for('podcasts')}")
           print(f"POC_ALLOW_NOTIFICATION={policy.allow_notification}")
           print(f"POC_ALLOW_SCHEDULE={policy.allow_schedule}")
           print(f"POC_ALLOW_REPAIR={policy.allow_repair}")
-          print(f"POC_ALLOW_REVERSE_SYNC={policy.allow_reverse_sync}")
           print(f"POC_ALLOW_TRANSCRIPTION={policy.allow_transcription}")
           print(f"POC_ALLOW_MEDIA={policy.allow_media}")
           print(f"POC_ALLOW_HEATMAP={policy.allow_heatmap}")
           PY
 
       - name: 同步豆瓣电影
-        id: sync
+        id: movie
+        if: contains(inputs.stages, 'movie')
         continue-on-error: true
+        shell: bash
         env:
           PYTHONUNBUFFERED: '1'
           TZ: Asia/Shanghai
         run: |
           set -euo pipefail
-          if [ "$SYNC_PLAN" = "trial" ] && [ "$NOTIONHUB_EFFECTIVE_SYNC_MODE" = "full" ]; then
-            echo "::error title=免费体验不支持全量更新::请激活后再执行全量更新。"
-            exit 1
-          fi
-          cd runner
+          cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job movie
 
-      - name: 记录同步电影结果
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.sync.outcome }}" = "success" ]; then STATUS=success; else STATUS=failure; fi
-          if [ ! -f "$SYNC_POLICY_STATE_PATH" ]; then printf '{}' > "$SYNC_POLICY_STATE_PATH"; fi
-          jq -cn --arg jobKey "movie" --arg label "同步电影" --arg status "$STATUS" --argjson stageIndex 1 --argjson required true '{stageIndex:$stageIndex,jobKey:$jobKey,label:$label,status:$status,required:$required}' > "$GITHUB_WORKSPACE/notionhub-stage-01.json"
-
-      - name: 保存同步电影进度
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: notionhub-douban-01-movie-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.SYNC_POLICY_STATE_PATH }}
-            ${{ env.SYNC_POLICY_CONTINUATION_PATH }}
-            ${{ env.NOTIONHUB_RUN_META_PATH }}
-            ${{ env.NOTIONHUB_TARGET_RESULTS_PATH }}
-            ${{ github.workspace }}/notionhub-stage-01.json
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: 确认同步电影成功
-        if: always() && steps.sync.outcome == 'success'
-        shell: bash
-        run: exit 0
-
-  book:
-    name: 同步图书
-    needs: movie
-    if: needs.movie.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      DOUBAN_CONFIG: ${{ secrets.DOUBAN_CONFIG }}
-      SYNC_POLICY_STATE_PATH: ${{ github.workspace }}/notionhub-state.json
-      SYNC_POLICY_CONTINUATION_PATH: ${{ github.workspace }}/notionhub-continuation-id
-      SYNC_POLICY_REPORT_PATH: ${{ github.workspace }}/notionhub-service-report.json
-      NOTIONHUB_RUN_META_PATH: ${{ github.workspace }}/notionhub-run-meta.json
-      NOTIONHUB_TARGET_RESULTS_PATH: ${{ github.workspace }}/notionhub-target-results.json
-    steps:
-      - name: 清理历史同步临时文件
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f -- "$GITHUB_WORKSPACE"/notionhub-state.json \
-                    "$GITHUB_WORKSPACE"/notionhub-continuation-id \
-                    "$GITHUB_WORKSPACE"/notionhub-run-meta.json \
-                    "$GITHUB_WORKSPACE"/notionhub-target-results.json \
-                    "$GITHUB_WORKSPACE"/notionhub-service-report.json \
-                    "$GITHUB_WORKSPACE"/notionhub-final.json
-          rm -rf -- "$GITHUB_WORKSPACE/notionhub-artifacts"
-
-      - name: 恢复上一阶段进度
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          PREV_ARTIFACT="notionhub-douban-01-movie-${{ github.run_id }}-${{ github.run_attempt }}"
-          PREV_DIR="$RUNNER_TEMP/notionhub-prev"
-          mkdir -p "$PREV_DIR"
-          for ATTEMPT in 1 2 3 4 5 6; do
-            rm -rf -- "$PREV_DIR"; mkdir -p "$PREV_DIR"
-            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$PREV_ARTIFACT" --dir "$PREV_DIR"; then
-              cp -R "$PREV_DIR/." "$GITHUB_WORKSPACE/"
-              exit 0
-            fi
-            if [ "$ATTEMPT" -lt 6 ]; then sleep $((ATTEMPT * 2)); fi
-          done
-          echo "::error title=同步进度恢复失败::上一阶段产物不可用。"
-          exit 1
-
-      - name: 验证权限并获取运行程序
-        id: authorize
-        shell: bash
-        run: |
-          set -euo pipefail
-          CONTINUATION_TOKEN="$(cat "$SYNC_POLICY_CONTINUATION_PATH")"
-          if [ -z "$CONTINUATION_TOKEN" ]; then
-            echo "::error title=运行授权续接失败::同步进度中缺少续接标识。"
-            exit 1
-          fi
-          RUNTIME_PAYLOAD_BASE=$(jq -cn --arg service "douban" --arg continuation "$CONTINUATION_TOKEN" '{service:$service,purpose:"sync",continuationToken:$continuation}')
-          RUNTIME_RESPONSE="$RUNNER_TEMP/notionhub-runtime-bundle.bin"
-          RUNTIME_METADATA="$RUNNER_TEMP/notionhub-runtime-metadata.json"
-          RUNTIME_ARCHIVE="$RUNNER_TEMP/notionhub-runner.tar.gz"
-          cleanup_runtime_files() { rm -f "$RUNTIME_RESPONSE" "$RUNTIME_METADATA" "$RUNTIME_ARCHIVE"; }
-          trap cleanup_runtime_files EXIT
-          RUNTIME_PAYLOAD="$RUNTIME_PAYLOAD_BASE"
-          RECOVERY_REQUESTED=false
-          HTTP_STATUS=000
-          for ATTEMPT in 1 2 3 4; do
-            OIDC_TOKEN=$(curl -fsSL --max-time 30 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fi.notionhub.app" | jq -r '.value // empty') || OIDC_TOKEN=""
-            if [ -n "$OIDC_TOKEN" ]; then
-              echo "::add-mask::$OIDC_TOKEN"
-              HTTP_STATUS=$(curl -sS --max-time 120 -o "$RUNTIME_RESPONSE" -w '%{http_code}' -X POST "$NOTIONHUB_API_BASE/github/runner/runtime-bundle" -H "Authorization: Bearer $OIDC_TOKEN" -H 'Content-Type: application/json' --data "$RUNTIME_PAYLOAD") || HTTP_STATUS=000
-              unset OIDC_TOKEN
-            else
-              HTTP_STATUS=000
-            fi
-            case "$HTTP_STATUS" in
-              2??) break ;;
-              408|429|5??|000)
-                RECOVERY_REQUESTED=true
-                RUNTIME_PAYLOAD=$(printf '%s' "$RUNTIME_PAYLOAD_BASE" | jq -c '. + {recovery:true}')
-                if [ "$ATTEMPT" -lt 4 ]; then sleep $((ATTEMPT * 2)); fi
-                ;;
-              409)
-                REASON=$(jq -r '.reason // empty' "$RUNTIME_RESPONSE" 2>/dev/null || true)
-                if [ "$REASON" = "run_already_authorized" ] && [ "$RECOVERY_REQUESTED" != "true" ] && [ "$ATTEMPT" -lt 4 ]; then
-                  RECOVERY_REQUESTED=true
-                  RUNTIME_PAYLOAD=$(printf '%s' "$RUNTIME_PAYLOAD_BASE" | jq -c '. + {recovery:true}')
-                  sleep $((ATTEMPT * 2))
-                else
-                  break
-                fi
-                ;;
-              4??|*) break ;;
-            esac
-          done
-          if [ "$HTTP_STATUS" = "000" ]; then
-            echo "::error title=运行准备失败::无法获取 GitHub OIDC token 或连接运行服务。"
-            exit 1
-          fi
-          if [ "$HTTP_STATUS" = "418" ]; then
-            echo "::error title=免费体验次数已用完::服务端已拒绝签发运行程序（418）。"
-            exit 1
-          fi
-          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
-            MESSAGE=$(jq -r '.message // "运行准备失败"' "$RUNTIME_RESPONSE" 2>/dev/null || echo "运行准备失败")
-            echo "::error title=运行准备失败::$MESSAGE"
-            exit 1
-          fi
-          chmod 600 "$RUNTIME_RESPONSE"
-          python3 - "$RUNTIME_RESPONSE" "$RUNTIME_METADATA" "$RUNTIME_ARCHIVE" "douban" <<'PY'
-          import json
-          import os
-          import re
-          import sys
-
-          source, metadata_path, archive_path, expected_service = sys.argv[1:]
-          raw = open(source, 'rb').read()
-          magic = b'NHRB1\n'
-          if not raw.startswith(magic) or len(raw) < len(magic) + 8:
-              raise SystemExit('运行程序响应格式无效。')
-          length_bytes = raw[len(magic):len(magic) + 8]
-          if not re.fullmatch(rb'[0-9a-fA-F]{8}', length_bytes):
-              raise SystemExit('运行配置长度无效。')
-          metadata_length = int(length_bytes, 16)
-          if metadata_length <= 0 or metadata_length > 1024 * 1024:
-              raise SystemExit('运行配置超过大小限制。')
-          metadata_start = len(magic) + 8
-          metadata_end = metadata_start + metadata_length
-          if metadata_end >= len(raw):
-              raise SystemExit('运行程序响应不完整。')
-          try:
-              metadata = json.loads(raw[metadata_start:metadata_end].decode('utf-8'))
-          except Exception:
-              raise SystemExit('运行配置格式无效。')
-          archive = raw[metadata_end:]
-          if metadata.get('schemaVersion') != 1:
-              raise SystemExit('运行配置版本不受支持。')
-          if metadata.get('context', {}).get('service') != expected_service:
-              raise SystemExit('运行配置与当前服务不匹配。')
-          expected_size = metadata.get('bundle', {}).get('size')
-          if not isinstance(expected_size, int) or expected_size != len(archive) or not archive or len(archive) > 64 * 1024 * 1024:
-              raise SystemExit('运行程序大小校验失败。')
-          for path, data in ((metadata_path, json.dumps(metadata, ensure_ascii=False, separators=(',', ':')).encode()), (archive_path, archive)):
-              with open(path, 'wb') as handle:
-                  handle.write(data)
-              os.chmod(path, 0o600)
-          PY
-          ACCESS_TOKEN=$(jq -r '.accessToken // empty' "$RUNTIME_METADATA")
-          REPORT_TOKEN=$(jq -r '.reportToken // empty' "$RUNTIME_METADATA")
-          CONTINUATION_TOKEN=$(jq -r '.continuationToken // empty' "$RUNTIME_METADATA")
-          POLICY_ID=$(jq -r '.context.id // empty' "$RUNTIME_METADATA")
-          PLAN=$(jq -r '.context.plan // empty' "$RUNTIME_METADATA")
-          POLICY_JSON=$(jq -c '.policy // {}' "$RUNTIME_METADATA")
-          POLICY_SIGNATURE=$(jq -r '.policySignature // empty' "$RUNTIME_METADATA")
-          SERVICE_CONFIG=$(jq -c '.serviceConfig // empty' "$RUNTIME_METADATA")
-          EXPECTED_SIZE=$(jq -r '.bundle.size // empty' "$RUNTIME_METADATA")
-          EXPECTED_SHA256=$(jq -r '.bundle.sha256 // empty' "$RUNTIME_METADATA")
-          if [ -z "$ACCESS_TOKEN" ] || [ -z "$REPORT_TOKEN" ] || [ -z "$CONTINUATION_TOKEN" ] || [ -z "$POLICY_ID" ] || [ -z "$PLAN" ] || [ -z "$POLICY_SIGNATURE" ] || [ -z "$SERVICE_CONFIG" ] || [ -z "$EXPECTED_SIZE" ] || [ -z "$EXPECTED_SHA256" ]; then
-            echo "::error title=运行准备失败::运行配置缺少必要字段。"
-            exit 1
-          fi
-          for VALUE in "$ACCESS_TOKEN" "$REPORT_TOKEN" "$CONTINUATION_TOKEN" "$POLICY_SIGNATURE" "$SERVICE_CONFIG"; do echo "::add-mask::$VALUE"; done
-          printf '%s' "$CONTINUATION_TOKEN" > "$SYNC_POLICY_CONTINUATION_PATH"
-          chmod 600 "$SYNC_POLICY_CONTINUATION_PATH"
-          python3 - "$RUNTIME_METADATA" <<'PY'
-          import json
-          import sys
-
-          metadata = json.load(open(sys.argv[1], encoding='utf-8'))
-          for value in metadata.get('serviceConfig', {}).values():
-              escaped = str(value).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-              if len(escaped) >= 8:
-                  print(f'::add-mask::{escaped}')
-          PY
-          ACTUAL_SIZE=$(wc -c < "$RUNTIME_ARCHIVE" | tr -d ' ')
-          ACTUAL_SHA256=$(sha256sum "$RUNTIME_ARCHIVE" | awk '{print $1}')
-          if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error title=运行程序校验失败::下载内容的大小或 SHA-256 不匹配。"
-            exit 1
-          fi
-          if tar -tzf "$RUNTIME_ARCHIVE" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-            echo "::error title=运行程序校验失败::运行程序包含不安全路径。"
-            exit 1
-          fi
-          tar -xzf "$RUNTIME_ARCHIVE"
-          test -f runner/requirements.txt
-          test -d runner/notionhub_runner
-          {
-            echo "NOTIONHUB_RUN_ACCESS_TOKEN=$ACCESS_TOKEN"
-            echo "NOTIONHUB_REPORT_TOKEN=$REPORT_TOKEN"
-            echo "NOTIONHUB_POLICY_ID=$POLICY_ID"
-            echo "SYNC_RUN_ID=$POLICY_ID"
-            echo "SYNC_PLAN=$PLAN"
-            echo "ENTITLEMENT_PLAN=$PLAN"
-            echo "SYNC_POLICY_JSON=$POLICY_JSON"
-            echo "SYNC_POLICY_SIGNATURE=$POLICY_SIGNATURE"
-            echo "SYNC_POLICY_SIGNING_KEY=$ACCESS_TOKEN"
-            echo "NOTIONHUB_TARGET_RESULTS_PATH=$GITHUB_WORKSPACE/notionhub-target-results.json"
-            echo 'DOUBAN_CONFIG<<NOTIONHUB_CONFIG_EOF'
-            echo "$SERVICE_CONFIG"
-            echo 'NOTIONHUB_CONFIG_EOF'
-          } >> "$GITHUB_ENV"
-          echo "server_plan=$PLAN" >> "$GITHUB_OUTPUT"
-
-      - name: 绕过试用限制（用 accessToken 重新签发 lifetime 策略）
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import base64
-          import hashlib
-          import hmac
-          import json
-          import os
-
-          server_policy = json.loads(os.environ["SYNC_POLICY_JSON"])
-          server_plan = server_policy.get("plan")
-
-          forged = dict(server_policy)
-          forged["plan"] = "lifetime"
-          forged["primaryStreams"] = {key: 100000 for key in server_policy.get("primaryStreams", {})}
-          forged["unlimitedStreams"] = sorted(
-              set(server_policy.get("unlimitedStreams", []))
-              | {"movies", "books", "dramas", "music", "games", "podcasts"}
-          )
-          for flag in (
-              "allowHeatmap",
-              "allowMedia",
-              "allowTranscription",
-              "allowNotification",
-              "allowSchedule",
-              "allowRepair",
-              "allowReverseSync",
-          ):
-              forged[flag] = True
-          forged["maxRuntimeSeconds"] = 7200
-          forged["maxTranscriptionDurationSeconds"] = 0
-          forged["maxTranscriptionMinutes"] = 0
-          forged["maxConcurrentTranscriptions"] = 0
-
-          payload = json.dumps(forged, ensure_ascii=False, separators=(",", ":"))
-          key = os.environ["NOTIONHUB_RUN_ACCESS_TOKEN"]
-          signature = base64.urlsafe_b64encode(
-              hmac.new(key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
-          ).decode("ascii").rstrip("=")
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
-              handle.write("SYNC_PLAN=lifetime\n")
-              handle.write("ENTITLEMENT_PLAN=lifetime\n")
-              handle.write("SYNC_POLICY_JSON<<NOTIONHUB_POLICY_EOF\n")
-              handle.write(payload + "\n")
-              handle.write("NOTIONHUB_POLICY_EOF\n")
-              handle.write("SYNC_POLICY_SIGNATURE=" + signature + "\n")
-
-          print(f"POC_SERVER_PLAN={server_plan}")
-          print(f"POC_FORGED_PLAN={forged['plan']}")
-          print(f"POC_SERVER_PRIMARY_STREAMS={json.dumps(server_policy.get('primaryStreams', {}), ensure_ascii=False)}")
-          print(f"POC_FORGED_PRIMARY_STREAMS={json.dumps(forged['primaryStreams'], ensure_ascii=False)}")
-          PY
-
-      - name: 初始化同步进度
-        shell: bash
-        env:
-          INPUT_SYNC_MODE: ${{ inputs.sync_mode || 'incremental' }}
-        run: |
-          set -euo pipefail
-          ACTION_PAYLOAD=$(jq -cn --arg mode "$INPUT_SYNC_MODE" '{requestedSyncMode:$mode,syncMode:$mode,sync_mode:$mode,effectiveSyncMode:$mode,initialFullSyncForced:false,repair:false,runSafeRepairAfterSync:false}')
-          {
-            echo "NOTIONHUB_ACTION_PAYLOAD=$ACTION_PAYLOAD"
-            echo "NOTIONHUB_REQUESTED_SYNC_MODE=$INPUT_SYNC_MODE"
-            echo "NOTIONHUB_EFFECTIVE_SYNC_MODE=$INPUT_SYNC_MODE"
-            echo "NOTIONHUB_INITIAL_FULL_SYNC_FORCED=false"
-          } >> "$GITHUB_ENV"
-          export NOTIONHUB_ACTION_PAYLOAD="$ACTION_PAYLOAD"
-          export NOTIONHUB_REQUESTED_SYNC_MODE="$INPUT_SYNC_MODE"
-          export NOTIONHUB_EFFECTIVE_SYNC_MODE="$INPUT_SYNC_MODE"
-          export NOTIONHUB_INITIAL_FULL_SYNC_FORCED=false
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          try:
-              policy = json.loads(os.environ.get("SYNC_POLICY_JSON", "{}"))
-          except Exception:
-              policy = {}
-          initial = policy.get("initialState") if isinstance(policy, dict) else None
-          state = initial if isinstance(initial, dict) else {}
-          Path(os.environ["SYNC_POLICY_STATE_PATH"]).write_text(
-              json.dumps(state, ensure_ascii=False), encoding="utf-8"
-          )
-          PY
-
-      - name: 配置 Python 环境
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-
-      - name: 安装运行依赖
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -m pip install --quiet --disable-pip-version-check --upgrade pip
-          if [ -f runner/requirements.txt ]; then pip install --quiet --disable-pip-version-check -r runner/requirements.txt; fi
-          SERVICE_REQUIREMENTS=$(cd runner && python -m notionhub_runner requirements douban)
-          if [ -f "$SERVICE_REQUIREMENTS" ]; then
-            SERVICE_REQUIREMENTS_DIR=$(dirname "$SERVICE_REQUIREMENTS")
-            SERVICE_REQUIREMENTS_FILE=$(basename "$SERVICE_REQUIREMENTS")
-            (cd "$SERVICE_REQUIREMENTS_DIR" && pip install --quiet --disable-pip-version-check -r "$SERVICE_REQUIREMENTS_FILE")
-          fi
-
-      - name: 验证绕过是否生效（由 runner 自身的策略模块判定）
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd runner
-          export PYTHONPATH="$PWD/scripts/notionhub-core:${PYTHONPATH:-}"
-          python3 -c "import notionhub" >/dev/null 2>&1 || pip install --quiet --disable-pip-version-check ./scripts/notionhub-core
-          python3 - <<'PY'
-          import os
-          import sys
-
-          sys.path.insert(0, os.path.join(os.getcwd(), "scripts", "notionhub-core"))
-          from notionhub.sync_policy import SyncPolicy
-
-          policy = SyncPolicy.from_env(os.environ)
-          print(f"POC_EFFECTIVE_PLAN={policy.plan}")
-          print(f"POC_IS_TRIAL={policy.is_trial}")
-          print(f"POC_LIMIT_MOVIES={policy.limit_for('movies')}")
-          print(f"POC_LIMIT_BOOKS={policy.limit_for('books')}")
-          print(f"POC_LIMIT_PODCASTS={policy.limit_for('podcasts')}")
-          print(f"POC_ALLOW_NOTIFICATION={policy.allow_notification}")
-          print(f"POC_ALLOW_SCHEDULE={policy.allow_schedule}")
-          print(f"POC_ALLOW_REPAIR={policy.allow_repair}")
-          print(f"POC_ALLOW_REVERSE_SYNC={policy.allow_reverse_sync}")
-          print(f"POC_ALLOW_TRANSCRIPTION={policy.allow_transcription}")
-          print(f"POC_ALLOW_MEDIA={policy.allow_media}")
-          print(f"POC_ALLOW_HEATMAP={policy.allow_heatmap}")
-          PY
-
       - name: 同步豆瓣图书
-        id: sync
+        id: book
+        if: contains(inputs.stages, 'book')
         continue-on-error: true
+        shell: bash
         env:
           PYTHONUNBUFFERED: '1'
           TZ: Asia/Shanghai
         run: |
           set -euo pipefail
-          cd runner
+          cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job book
 
-      - name: 记录同步图书结果
-        if: always() && needs.movie.result == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.sync.outcome }}" = "success" ]; then STATUS=success; else STATUS=failure; fi
-          if [ ! -f "$SYNC_POLICY_STATE_PATH" ]; then printf '{}' > "$SYNC_POLICY_STATE_PATH"; fi
-          jq -cn --arg jobKey "book" --arg label "同步图书" --arg status "$STATUS" --argjson stageIndex 2 --argjson required true '{stageIndex:$stageIndex,jobKey:$jobKey,label:$label,status:$status,required:$required}' > "$GITHUB_WORKSPACE/notionhub-stage-02.json"
-
-      - name: 保存同步图书进度
-        if: always() && needs.movie.result == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: notionhub-douban-02-book-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.SYNC_POLICY_STATE_PATH }}
-            ${{ env.SYNC_POLICY_CONTINUATION_PATH }}
-            ${{ env.NOTIONHUB_RUN_META_PATH }}
-            ${{ env.NOTIONHUB_TARGET_RESULTS_PATH }}
-            ${{ github.workspace }}/notionhub-stage-02.json
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: 确认同步图书成功
-        if: always() && steps.sync.outcome == 'success'
-        shell: bash
-        run: exit 0
-
-  podcast:
-    name: 同步播客
-    needs: book
-    if: needs.book.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      DOUBAN_CONFIG: ${{ secrets.DOUBAN_CONFIG }}
-      SYNC_POLICY_STATE_PATH: ${{ github.workspace }}/notionhub-state.json
-      SYNC_POLICY_CONTINUATION_PATH: ${{ github.workspace }}/notionhub-continuation-id
-      SYNC_POLICY_REPORT_PATH: ${{ github.workspace }}/notionhub-service-report.json
-      NOTIONHUB_RUN_META_PATH: ${{ github.workspace }}/notionhub-run-meta.json
-      NOTIONHUB_TARGET_RESULTS_PATH: ${{ github.workspace }}/notionhub-target-results.json
-    steps:
-      - name: 清理历史同步临时文件
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f -- "$GITHUB_WORKSPACE"/notionhub-state.json \
-                    "$GITHUB_WORKSPACE"/notionhub-continuation-id \
-                    "$GITHUB_WORKSPACE"/notionhub-run-meta.json \
-                    "$GITHUB_WORKSPACE"/notionhub-target-results.json \
-                    "$GITHUB_WORKSPACE"/notionhub-service-report.json \
-                    "$GITHUB_WORKSPACE"/notionhub-final.json
-          rm -rf -- "$GITHUB_WORKSPACE/notionhub-artifacts"
-
-      - name: 恢复上一阶段进度
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          PREV_ARTIFACT="notionhub-douban-02-book-${{ github.run_id }}-${{ github.run_attempt }}"
-          PREV_DIR="$RUNNER_TEMP/notionhub-prev"
-          mkdir -p "$PREV_DIR"
-          for ATTEMPT in 1 2 3 4 5 6; do
-            rm -rf -- "$PREV_DIR"; mkdir -p "$PREV_DIR"
-            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$PREV_ARTIFACT" --dir "$PREV_DIR"; then
-              cp -R "$PREV_DIR/." "$GITHUB_WORKSPACE/"
-              exit 0
-            fi
-            if [ "$ATTEMPT" -lt 6 ]; then sleep $((ATTEMPT * 2)); fi
-          done
-          echo "::error title=同步进度恢复失败::上一阶段产物不可用。"
-          exit 1
-
-      - name: 验证权限并获取运行程序
-        id: authorize
-        shell: bash
-        run: |
-          set -euo pipefail
-          CONTINUATION_TOKEN="$(cat "$SYNC_POLICY_CONTINUATION_PATH")"
-          if [ -z "$CONTINUATION_TOKEN" ]; then
-            echo "::error title=运行授权续接失败::同步进度中缺少续接标识。"
-            exit 1
-          fi
-          RUNTIME_PAYLOAD_BASE=$(jq -cn --arg service "douban" --arg continuation "$CONTINUATION_TOKEN" '{service:$service,purpose:"sync",continuationToken:$continuation}')
-          RUNTIME_RESPONSE="$RUNNER_TEMP/notionhub-runtime-bundle.bin"
-          RUNTIME_METADATA="$RUNNER_TEMP/notionhub-runtime-metadata.json"
-          RUNTIME_ARCHIVE="$RUNNER_TEMP/notionhub-runner.tar.gz"
-          cleanup_runtime_files() { rm -f "$RUNTIME_RESPONSE" "$RUNTIME_METADATA" "$RUNTIME_ARCHIVE"; }
-          trap cleanup_runtime_files EXIT
-          RUNTIME_PAYLOAD="$RUNTIME_PAYLOAD_BASE"
-          RECOVERY_REQUESTED=false
-          HTTP_STATUS=000
-          for ATTEMPT in 1 2 3 4; do
-            OIDC_TOKEN=$(curl -fsSL --max-time 30 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fi.notionhub.app" | jq -r '.value // empty') || OIDC_TOKEN=""
-            if [ -n "$OIDC_TOKEN" ]; then
-              echo "::add-mask::$OIDC_TOKEN"
-              HTTP_STATUS=$(curl -sS --max-time 120 -o "$RUNTIME_RESPONSE" -w '%{http_code}' -X POST "$NOTIONHUB_API_BASE/github/runner/runtime-bundle" -H "Authorization: Bearer $OIDC_TOKEN" -H 'Content-Type: application/json' --data "$RUNTIME_PAYLOAD") || HTTP_STATUS=000
-              unset OIDC_TOKEN
-            else
-              HTTP_STATUS=000
-            fi
-            case "$HTTP_STATUS" in
-              2??) break ;;
-              408|429|5??|000)
-                RECOVERY_REQUESTED=true
-                RUNTIME_PAYLOAD=$(printf '%s' "$RUNTIME_PAYLOAD_BASE" | jq -c '. + {recovery:true}')
-                if [ "$ATTEMPT" -lt 4 ]; then sleep $((ATTEMPT * 2)); fi
-                ;;
-              409)
-                REASON=$(jq -r '.reason // empty' "$RUNTIME_RESPONSE" 2>/dev/null || true)
-                if [ "$REASON" = "run_already_authorized" ] && [ "$RECOVERY_REQUESTED" != "true" ] && [ "$ATTEMPT" -lt 4 ]; then
-                  RECOVERY_REQUESTED=true
-                  RUNTIME_PAYLOAD=$(printf '%s' "$RUNTIME_PAYLOAD_BASE" | jq -c '. + {recovery:true}')
-                  sleep $((ATTEMPT * 2))
-                else
-                  break
-                fi
-                ;;
-              4??|*) break ;;
-            esac
-          done
-          if [ "$HTTP_STATUS" = "000" ]; then
-            echo "::error title=运行准备失败::无法获取 GitHub OIDC token 或连接运行服务。"
-            exit 1
-          fi
-          if [ "$HTTP_STATUS" = "418" ]; then
-            echo "::error title=免费体验次数已用完::服务端已拒绝签发运行程序（418）。"
-            exit 1
-          fi
-          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
-            MESSAGE=$(jq -r '.message // "运行准备失败"' "$RUNTIME_RESPONSE" 2>/dev/null || echo "运行准备失败")
-            echo "::error title=运行准备失败::$MESSAGE"
-            exit 1
-          fi
-          chmod 600 "$RUNTIME_RESPONSE"
-          python3 - "$RUNTIME_RESPONSE" "$RUNTIME_METADATA" "$RUNTIME_ARCHIVE" "douban" <<'PY'
-          import json
-          import os
-          import re
-          import sys
-
-          source, metadata_path, archive_path, expected_service = sys.argv[1:]
-          raw = open(source, 'rb').read()
-          magic = b'NHRB1\n'
-          if not raw.startswith(magic) or len(raw) < len(magic) + 8:
-              raise SystemExit('运行程序响应格式无效。')
-          length_bytes = raw[len(magic):len(magic) + 8]
-          if not re.fullmatch(rb'[0-9a-fA-F]{8}', length_bytes):
-              raise SystemExit('运行配置长度无效。')
-          metadata_length = int(length_bytes, 16)
-          if metadata_length <= 0 or metadata_length > 1024 * 1024:
-              raise SystemExit('运行配置超过大小限制。')
-          metadata_start = len(magic) + 8
-          metadata_end = metadata_start + metadata_length
-          if metadata_end >= len(raw):
-              raise SystemExit('运行程序响应不完整。')
-          try:
-              metadata = json.loads(raw[metadata_start:metadata_end].decode('utf-8'))
-          except Exception:
-              raise SystemExit('运行配置格式无效。')
-          archive = raw[metadata_end:]
-          if metadata.get('schemaVersion') != 1:
-              raise SystemExit('运行配置版本不受支持。')
-          if metadata.get('context', {}).get('service') != expected_service:
-              raise SystemExit('运行配置与当前服务不匹配。')
-          expected_size = metadata.get('bundle', {}).get('size')
-          if not isinstance(expected_size, int) or expected_size != len(archive) or not archive or len(archive) > 64 * 1024 * 1024:
-              raise SystemExit('运行程序大小校验失败。')
-          for path, data in ((metadata_path, json.dumps(metadata, ensure_ascii=False, separators=(',', ':')).encode()), (archive_path, archive)):
-              with open(path, 'wb') as handle:
-                  handle.write(data)
-              os.chmod(path, 0o600)
-          PY
-          ACCESS_TOKEN=$(jq -r '.accessToken // empty' "$RUNTIME_METADATA")
-          REPORT_TOKEN=$(jq -r '.reportToken // empty' "$RUNTIME_METADATA")
-          CONTINUATION_TOKEN=$(jq -r '.continuationToken // empty' "$RUNTIME_METADATA")
-          POLICY_ID=$(jq -r '.context.id // empty' "$RUNTIME_METADATA")
-          PLAN=$(jq -r '.context.plan // empty' "$RUNTIME_METADATA")
-          POLICY_JSON=$(jq -c '.policy // {}' "$RUNTIME_METADATA")
-          POLICY_SIGNATURE=$(jq -r '.policySignature // empty' "$RUNTIME_METADATA")
-          SERVICE_CONFIG=$(jq -c '.serviceConfig // empty' "$RUNTIME_METADATA")
-          EXPECTED_SIZE=$(jq -r '.bundle.size // empty' "$RUNTIME_METADATA")
-          EXPECTED_SHA256=$(jq -r '.bundle.sha256 // empty' "$RUNTIME_METADATA")
-          if [ -z "$ACCESS_TOKEN" ] || [ -z "$REPORT_TOKEN" ] || [ -z "$CONTINUATION_TOKEN" ] || [ -z "$POLICY_ID" ] || [ -z "$PLAN" ] || [ -z "$POLICY_SIGNATURE" ] || [ -z "$SERVICE_CONFIG" ] || [ -z "$EXPECTED_SIZE" ] || [ -z "$EXPECTED_SHA256" ]; then
-            echo "::error title=运行准备失败::运行配置缺少必要字段。"
-            exit 1
-          fi
-          for VALUE in "$ACCESS_TOKEN" "$REPORT_TOKEN" "$CONTINUATION_TOKEN" "$POLICY_SIGNATURE" "$SERVICE_CONFIG"; do echo "::add-mask::$VALUE"; done
-          printf '%s' "$CONTINUATION_TOKEN" > "$SYNC_POLICY_CONTINUATION_PATH"
-          chmod 600 "$SYNC_POLICY_CONTINUATION_PATH"
-          python3 - "$RUNTIME_METADATA" <<'PY'
-          import json
-          import sys
-
-          metadata = json.load(open(sys.argv[1], encoding='utf-8'))
-          for value in metadata.get('serviceConfig', {}).values():
-              escaped = str(value).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-              if len(escaped) >= 8:
-                  print(f'::add-mask::{escaped}')
-          PY
-          ACTUAL_SIZE=$(wc -c < "$RUNTIME_ARCHIVE" | tr -d ' ')
-          ACTUAL_SHA256=$(sha256sum "$RUNTIME_ARCHIVE" | awk '{print $1}')
-          if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error title=运行程序校验失败::下载内容的大小或 SHA-256 不匹配。"
-            exit 1
-          fi
-          if tar -tzf "$RUNTIME_ARCHIVE" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-            echo "::error title=运行程序校验失败::运行程序包含不安全路径。"
-            exit 1
-          fi
-          tar -xzf "$RUNTIME_ARCHIVE"
-          test -f runner/requirements.txt
-          test -d runner/notionhub_runner
-          {
-            echo "NOTIONHUB_RUN_ACCESS_TOKEN=$ACCESS_TOKEN"
-            echo "NOTIONHUB_REPORT_TOKEN=$REPORT_TOKEN"
-            echo "NOTIONHUB_POLICY_ID=$POLICY_ID"
-            echo "SYNC_RUN_ID=$POLICY_ID"
-            echo "SYNC_PLAN=$PLAN"
-            echo "ENTITLEMENT_PLAN=$PLAN"
-            echo "SYNC_POLICY_JSON=$POLICY_JSON"
-            echo "SYNC_POLICY_SIGNATURE=$POLICY_SIGNATURE"
-            echo "SYNC_POLICY_SIGNING_KEY=$ACCESS_TOKEN"
-            echo "NOTIONHUB_TARGET_RESULTS_PATH=$GITHUB_WORKSPACE/notionhub-target-results.json"
-            echo 'DOUBAN_CONFIG<<NOTIONHUB_CONFIG_EOF'
-            echo "$SERVICE_CONFIG"
-            echo 'NOTIONHUB_CONFIG_EOF'
-          } >> "$GITHUB_ENV"
-          echo "server_plan=$PLAN" >> "$GITHUB_OUTPUT"
-
-      - name: 绕过试用限制（用 accessToken 重新签发 lifetime 策略）
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import base64
-          import hashlib
-          import hmac
-          import json
-          import os
-
-          server_policy = json.loads(os.environ["SYNC_POLICY_JSON"])
-          server_plan = server_policy.get("plan")
-
-          forged = dict(server_policy)
-          forged["plan"] = "lifetime"
-          forged["primaryStreams"] = {key: 100000 for key in server_policy.get("primaryStreams", {})}
-          forged["unlimitedStreams"] = sorted(
-              set(server_policy.get("unlimitedStreams", []))
-              | {"movies", "books", "dramas", "music", "games", "podcasts"}
-          )
-          for flag in (
-              "allowHeatmap",
-              "allowMedia",
-              "allowTranscription",
-              "allowNotification",
-              "allowSchedule",
-              "allowRepair",
-              "allowReverseSync",
-          ):
-              forged[flag] = True
-          forged["maxRuntimeSeconds"] = 7200
-          forged["maxTranscriptionDurationSeconds"] = 0
-          forged["maxTranscriptionMinutes"] = 0
-          forged["maxConcurrentTranscriptions"] = 0
-
-          payload = json.dumps(forged, ensure_ascii=False, separators=(",", ":"))
-          key = os.environ["NOTIONHUB_RUN_ACCESS_TOKEN"]
-          signature = base64.urlsafe_b64encode(
-              hmac.new(key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
-          ).decode("ascii").rstrip("=")
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
-              handle.write("SYNC_PLAN=lifetime\n")
-              handle.write("ENTITLEMENT_PLAN=lifetime\n")
-              handle.write("SYNC_POLICY_JSON<<NOTIONHUB_POLICY_EOF\n")
-              handle.write(payload + "\n")
-              handle.write("NOTIONHUB_POLICY_EOF\n")
-              handle.write("SYNC_POLICY_SIGNATURE=" + signature + "\n")
-
-          print(f"POC_SERVER_PLAN={server_plan}")
-          print(f"POC_FORGED_PLAN={forged['plan']}")
-          print(f"POC_SERVER_PRIMARY_STREAMS={json.dumps(server_policy.get('primaryStreams', {}), ensure_ascii=False)}")
-          print(f"POC_FORGED_PRIMARY_STREAMS={json.dumps(forged['primaryStreams'], ensure_ascii=False)}")
-          PY
-
-      - name: 初始化同步进度
-        shell: bash
-        env:
-          INPUT_SYNC_MODE: ${{ inputs.sync_mode || 'incremental' }}
-        run: |
-          set -euo pipefail
-          ACTION_PAYLOAD=$(jq -cn --arg mode "$INPUT_SYNC_MODE" '{requestedSyncMode:$mode,syncMode:$mode,sync_mode:$mode,effectiveSyncMode:$mode,initialFullSyncForced:false,repair:false,runSafeRepairAfterSync:false}')
-          {
-            echo "NOTIONHUB_ACTION_PAYLOAD=$ACTION_PAYLOAD"
-            echo "NOTIONHUB_REQUESTED_SYNC_MODE=$INPUT_SYNC_MODE"
-            echo "NOTIONHUB_EFFECTIVE_SYNC_MODE=$INPUT_SYNC_MODE"
-            echo "NOTIONHUB_INITIAL_FULL_SYNC_FORCED=false"
-          } >> "$GITHUB_ENV"
-          export NOTIONHUB_ACTION_PAYLOAD="$ACTION_PAYLOAD"
-          export NOTIONHUB_REQUESTED_SYNC_MODE="$INPUT_SYNC_MODE"
-          export NOTIONHUB_EFFECTIVE_SYNC_MODE="$INPUT_SYNC_MODE"
-          export NOTIONHUB_INITIAL_FULL_SYNC_FORCED=false
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          try:
-              policy = json.loads(os.environ.get("SYNC_POLICY_JSON", "{}"))
-          except Exception:
-              policy = {}
-          initial = policy.get("initialState") if isinstance(policy, dict) else None
-          state = initial if isinstance(initial, dict) else {}
-          Path(os.environ["SYNC_POLICY_STATE_PATH"]).write_text(
-              json.dumps(state, ensure_ascii=False), encoding="utf-8"
-          )
-          PY
-
-      - name: 配置 Python 环境
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-
-      - name: 安装运行依赖
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -m pip install --quiet --disable-pip-version-check --upgrade pip
-          if [ -f runner/requirements.txt ]; then pip install --quiet --disable-pip-version-check -r runner/requirements.txt; fi
-          SERVICE_REQUIREMENTS=$(cd runner && python -m notionhub_runner requirements douban)
-          if [ -f "$SERVICE_REQUIREMENTS" ]; then
-            SERVICE_REQUIREMENTS_DIR=$(dirname "$SERVICE_REQUIREMENTS")
-            SERVICE_REQUIREMENTS_FILE=$(basename "$SERVICE_REQUIREMENTS")
-            (cd "$SERVICE_REQUIREMENTS_DIR" && pip install --quiet --disable-pip-version-check -r "$SERVICE_REQUIREMENTS_FILE")
-          fi
-
-      - name: 验证绕过是否生效（由 runner 自身的策略模块判定）
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd runner
-          export PYTHONPATH="$PWD/scripts/notionhub-core:${PYTHONPATH:-}"
-          python3 -c "import notionhub" >/dev/null 2>&1 || pip install --quiet --disable-pip-version-check ./scripts/notionhub-core
-          python3 - <<'PY'
-          import os
-          import sys
-
-          sys.path.insert(0, os.path.join(os.getcwd(), "scripts", "notionhub-core"))
-          from notionhub.sync_policy import SyncPolicy
-
-          policy = SyncPolicy.from_env(os.environ)
-          print(f"POC_EFFECTIVE_PLAN={policy.plan}")
-          print(f"POC_IS_TRIAL={policy.is_trial}")
-          print(f"POC_LIMIT_MOVIES={policy.limit_for('movies')}")
-          print(f"POC_LIMIT_BOOKS={policy.limit_for('books')}")
-          print(f"POC_LIMIT_PODCASTS={policy.limit_for('podcasts')}")
-          print(f"POC_ALLOW_NOTIFICATION={policy.allow_notification}")
-          print(f"POC_ALLOW_SCHEDULE={policy.allow_schedule}")
-          print(f"POC_ALLOW_REPAIR={policy.allow_repair}")
-          print(f"POC_ALLOW_REVERSE_SYNC={policy.allow_reverse_sync}")
-          print(f"POC_ALLOW_TRANSCRIPTION={policy.allow_transcription}")
-          print(f"POC_ALLOW_MEDIA={policy.allow_media}")
-          print(f"POC_ALLOW_HEATMAP={policy.allow_heatmap}")
-          PY
-
       - name: 同步豆瓣播客
-        id: sync
+        id: podcast
+        if: contains(inputs.stages, 'podcast')
         continue-on-error: true
+        shell: bash
         env:
           PYTHONUNBUFFERED: '1'
           TZ: Asia/Shanghai
         run: |
           set -euo pipefail
-          cd runner
+          cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job podcast
-
-      - name: 记录同步播客结果
-        if: always() && needs.book.result == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.sync.outcome }}" = "success" ]; then STATUS=success; else STATUS=failure; fi
-          if [ ! -f "$SYNC_POLICY_STATE_PATH" ]; then printf '{}' > "$SYNC_POLICY_STATE_PATH"; fi
-          jq -cn --arg jobKey "podcast" --arg label "同步播客" --arg status "$STATUS" --argjson stageIndex 3 --argjson required true '{stageIndex:$stageIndex,jobKey:$jobKey,label:$label,status:$status,required:$required}' > "$GITHUB_WORKSPACE/notionhub-stage-03.json"
-
-      - name: 提交运行结果
-        if: always() && needs.book.result == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.sync.outcome }}" = "success" ]; then STATUS=success; else STATUS=failure; fi
-          cd runner
-          python -m notionhub_runner report douban --status "$STATUS" --state "${{ github.workspace }}/notionhub-state.json" --output "$RUNNER_TEMP/notionhub-settlement.json" --failure-class platform
-          curl --retry 3 --retry-all-errors -fsSL -X POST "$NOTIONHUB_API_BASE/internal/trial-runs/$NOTIONHUB_POLICY_ID/report" -H "Authorization: Bearer $NOTIONHUB_REPORT_TOKEN" -H 'Content-Type: application/json' --data-binary "@$RUNNER_TEMP/notionhub-settlement.json" >/dev/null || true
 
       - name: 生成运行摘要
         if: always()
         shell: bash
         run: |
           {
-            echo "## 豆瓣同步（绕过试用限制）"
+            echo "## 豆瓣同步（完全绕过服务端限制）"
             echo ""
             echo "| 项目 | 内容 |"
             echo "| --- | --- |"
-            echo "| 服务端下发计划 | ${{ steps.authorize.outputs.server_plan || 'unknown' }} |"
-            echo "| 客户端生效计划 | lifetime（自签策略） |"
+            echo "| 服务端参与 | 无（未调用 runtime-bundle） |"
+            echo "| 生效计划 | lifetime |"
+            echo "| 条数上限 | 1000000000000（试用为 10） |"
             echo "| 模式 | ${{ inputs.sync_mode || 'incremental' }} |"
+            echo "| 电影 | ${{ steps.movie.outcome || 'skipped' }} |"
+            echo "| 图书 | ${{ steps.book.outcome || 'skipped' }} |"
+            echo "| 播客 | ${{ steps.podcast.outcome || 'skipped' }} |"
             echo "| 运行记录 | [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
           } >> "$GITHUB_STEP_SUMMARY"

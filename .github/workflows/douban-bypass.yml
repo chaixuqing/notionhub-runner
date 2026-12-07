@@ -797,6 +797,85 @@ jobs:
           print(f"CATEGORYFIX_UPDATED={updated} EMPTY_TAGS={empty_tags} FAILED={failed} SKIPPED={skipped}", flush=True)
           PY
 
+
+      - name: 修复 7/7：清理误写入的两个库（移入回收站）
+        if: always() && inputs.repair == 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def api(url, payload=None, method=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              m = method or ("POST" if data else "GET")
+              last = None
+              for attempt in range(10):
+                  req = urllib.request.Request(url, data=data, headers=headers, method=m)
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      last = exc
+                      if exc.code != 429:
+                          raise
+                      time.sleep(min(int(exc.headers.get("Retry-After", "5") or 5), 30))
+                  except Exception:
+                      time.sleep(5)
+              raise last
+
+          def title_of(row):
+              for v in (row.get("properties") or {}).values():
+                  if v.get("type") == "title":
+                      return "".join(t.get("plain_text", "") for t in v.get("title", []))
+              return ""
+
+          def query_all(ds):
+              rows, cursor = [], None
+              while True:
+                  body = {"page_size": 100}
+                  if cursor:
+                      body["start_cursor"] = cursor
+                  p = api(f"https://api.notion.com/v1/data_sources/{ds}/query", body)
+                  rows.extend(p.get("results", []))
+                  cursor = p.get("next_cursor")
+                  if not p.get("has_more"):
+                      return rows
+
+          # --- 1) podcast author DB: rows created by the wrong run (>= 2026-12-06T14:50Z) ---
+          PODCAST_AUTHOR_DS = "336ea46f-73e6-8296-b533-07b6fcf3b065"
+          rows = query_all(PODCAST_AUTHOR_DS)
+          pollute = [r for r in rows if (r.get("created_time") or "") >= "2026-12-06T14:50:00"]
+          print(f"CLEANUP_PODCAST_AUTHOR total={len(rows)} polluted={len(pollute)}", flush=True)
+          print("CLEANUP_PODCAST_LIST=" + json.dumps([title_of(r) for r in pollute[:50]], ensure_ascii=False), flush=True)
+          for r in pollute:
+              api(f"https://api.notion.com/v1/pages/{r['id']}", {"in_trash": True}, method="PATCH")
+          print(f"CLEANUP_PODCAST_TRASHED={len(pollute)}", flush=True)
+
+          # --- 2) movie category DB: book-category pages (created >= 2026-12-06T22:20Z by 6/6 wrong run) ---
+          MOVIE_CAT_DS = "6a7ea46f-73e6-8383-818b-8744e22b1394"
+          rows = query_all(MOVIE_CAT_DS)
+          pollute2 = [r for r in rows if (r.get("created_time") or "") >= "2026-12-06T22:20:00"]
+          print(f"CLEANUP_MOVIE_CAT total={len(rows)} polluted={len(pollute2)}", flush=True)
+          print("CLEANUP_MOVIECAT_LIST=" + json.dumps([title_of(r) for r in pollute2[:60]], ensure_ascii=False), flush=True)
+          for r in pollute2:
+              api(f"https://api.notion.com/v1/pages/{r['id']}", {"in_trash": True}, method="PATCH")
+          print(f"CLEANUP_MOVIECAT_TRASHED={len(pollute2)}", flush=True)
+          PY
+
       - name: 核验 Notion 数据质量
         if: always() && inputs.verify == 'true'
         shell: bash

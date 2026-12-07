@@ -1300,6 +1300,111 @@ jobs:
           print("MOVIECAT_TITLES=" + json.dumps(titles, ensure_ascii=False))
           PY
 
+
+      - name: 探针：状态选项分组 + 页面归属 + 状态分布抽样
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          notion_data = config.get("DOUBAN_NOTION_DATA", {})
+          if isinstance(notion_data, str):
+              try:
+                  notion_data = json.loads(notion_data)
+              except Exception:
+                  notion_data = {}
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def pick(*needles):
+              for k, v in notion_data.items():
+                  if all(n.lower() in k.lower() for n in needles):
+                      return v
+              return None
+
+          movie_ds = pick("MOVIE", "DATA_SOURCE_ID")
+          book_ds = pick("READING", "BOOK", "DATA_SOURCE_ID") or pick("BOOK", "DATA_SOURCE_ID")
+
+          def api(url, payload=None, method=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              m = method or ("POST" if data else "GET")
+              last = None
+              for attempt in range(10):
+                  req = urllib.request.Request(url, data=data, headers=headers, method=m)
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      last = exc
+                      if exc.code != 429:
+                          raise
+                      time.sleep(min(int(exc.headers.get("Retry-After", "5") or 5), 30))
+                  except Exception:
+                      time.sleep(5)
+              raise last
+
+          def title_of(props):
+              for v in props.values():
+                  if v.get("type") == "title":
+                      return "".join(t.get("plain_text", "") for t in v.get("title", []))
+              return ""
+
+          # --- 0) 页面 d8bea46f 是什么 ---
+          try:
+              page = api("https://api.notion.com/v1/pages/d8bea46f-73e6-834c-91f3-816c942d005")
+              print("PAGE_TITLE=" + json.dumps(title_of(page.get("properties", {})), ensure_ascii=False))
+              print("PAGE_PARENT=" + json.dumps(page.get("parent", {}), ensure_ascii=False))
+              print("PAGE_URL=" + str(page.get("url", "")))
+          except Exception as exc:
+              print(f"PAGE_ERROR={exc}")
+
+          # --- 1) 状态属性的选项与分组 ---
+          for label, ds in (("MOVIE", movie_ds), ("BOOK", book_ds)):
+              if not ds:
+                  continue
+              info = api(f"https://api.notion.com/v1/data_sources/{ds}")
+              st = (info.get("properties") or {}).get("状态") or {}
+              payload = st.get("status") or {}
+              print(f"STATUSPROP_{label}_OPTIONS=" + json.dumps(
+                  [{"name": o.get("name"), "id": o.get("id"), "color": o.get("color")} for o in payload.get("options", [])],
+                  ensure_ascii=False))
+              print(f"STATUSPROP_{label}_GROUPS=" + json.dumps(payload.get("groups", []), ensure_ascii=False))
+
+          # --- 2) 电影状态分布 + 每状态抽样 ---
+          rows, cursor = [], None
+          while True:
+              body = {"page_size": 100}
+              if cursor:
+                  body["start_cursor"] = cursor
+              p = api(f"https://api.notion.com/v1/data_sources/{movie_ds}/query", body)
+              rows.extend(p.get("results", []))
+              cursor = p.get("next_cursor")
+              if not p.get("has_more"):
+                  break
+          dist = {}
+          samples = {}
+          for r in rows:
+              props = r.get("properties", {})
+              st = (props.get("状态") or {}).get("status") or {}
+              name = (st.get("name") or "<空>")
+              dist[name] = dist.get(name, 0) + 1
+              samples.setdefault(name, []).append(title_of(props))
+          print("MOVIESTATUS_DIST=" + json.dumps(dist, ensure_ascii=False))
+          for name, titles in samples.items():
+              print(f"MOVIESTATUS_SAMPLE[{name}]=" + json.dumps(titles[:5], ensure_ascii=False))
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash

@@ -865,10 +865,22 @@ jobs:
               api(f"https://api.notion.com/v1/pages/{r['id']}", {"in_trash": True}, method="PATCH")
           print(f"CLEANUP_PODCAST_TRASHED={len(pollute)}", flush=True)
 
-          # --- 2) movie category DB: book-category pages (created >= 2026-12-06T22:20Z by 6/6 wrong run) ---
+          # --- 2) movie category DB: book-category pages written by earlier wrong 6/6 runs (>= 2026-12-06T17:00Z) ---
+          # 只清理图书白名单类目（传记/随笔/心理学等），保留电影类目（电影/喜剧/动作…）
+          BOOK_ONLY_CATEGORIES = {
+              "传记", "回忆录", "随笔", "散文", "诗歌", "戏剧", "哲学", "心理学", "社会学", "人类学",
+              "政治学", "经济学", "金融", "商业", "科普", "科学", "数学", "物理", "生物", "计算机",
+              "编程", "互联网", "人工智能", "教育", "成长", "自我管理", "思维", "医学", "健康", "育儿",
+              "佛学", "国学", "法学", "建筑", "中国文学", "外国文学", "英国文学", "美国文学", "日本文学",
+              "法国文学", "推理小说", "侦探小说", "武侠", "奇幻", "历史",
+          }
           MOVIE_CAT_DS = "6a7ea46f-73e6-8383-818b-8744e22b1394"
           rows = query_all(MOVIE_CAT_DS)
-          pollute2 = [r for r in rows if (r.get("created_time") or "") >= "2026-12-06T22:20:00"]
+          pollute2 = [
+              r for r in rows
+              if (r.get("created_time") or "") >= "2026-12-06T17:00:00"
+              and title_of(r) in BOOK_ONLY_CATEGORIES
+          ]
           print(f"CLEANUP_MOVIE_CAT total={len(rows)} polluted={len(pollute2)}", flush=True)
           print("CLEANUP_MOVIECAT_LIST=" + json.dumps([title_of(r) for r in pollute2[:60]], ensure_ascii=False), flush=True)
           for r in pollute2:

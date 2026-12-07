@@ -981,24 +981,6 @@ jobs:
                   if not p.get("has_more"):
                       return rows
 
-          # 短路预检：两个库都没有待清理行时直接结束
-          PODCAST_AUTHOR_DS = "336ea46f-73e6-8296-b533-07b6fcf3b065"
-          MOVIE_CAT_DS = "6a7ea46f-73e6-8383-818b-8744e22b1394"
-          def _count_polluted(ds, cutoff, only_titles=None):
-              try:
-                  rows = query_all(ds)
-              except Exception:
-                  return 0, []
-              hits = [r for r in rows if (r.get("created_time") or "") >= cutoff
-                      and (only_titles is None or title_of(r) in only_titles)]
-              return len(hits), [title_of(r) for r in hits[:5]]
-          _p1, _ = _count_polluted(PODCAST_AUTHOR_DS, "2026-12-06T14:50:00")
-          _p2, _ = _count_polluted(MOVIE_CAT_DS, "2026-12-06T17:00:00", BOOK_ONLY_CATEGORIES)
-          print(f"CLEANUP_PENDING podcast={_p1} moviecat={_p2}", flush=True)
-          if _p1 == 0 and _p2 == 0:
-              print("CLEANUP_SHORT_CIRCUIT=nothing to clean", flush=True)
-              raise SystemExit(0)
-
           # --- 1) podcast author DB: rows created by the wrong run (>= 2026-12-06T14:50Z) ---
           PODCAST_AUTHOR_DS = "336ea46f-73e6-8296-b533-07b6fcf3b065"
           rows = query_all(PODCAST_AUTHOR_DS)
@@ -1018,6 +1000,25 @@ jobs:
               "佛学", "国学", "法学", "建筑", "中国文学", "外国文学", "英国文学", "美国文学", "日本文学",
               "法国文学", "推理小说", "侦探小说", "武侠", "奇幻", "历史",
           }
+
+          # 短路预检：两个库都没有待清理行时直接结束
+          PODCAST_AUTHOR_DS = "336ea46f-73e6-8296-b533-07b6fcf3b065"
+          MOVIE_CAT_DS = "6a7ea46f-73e6-8383-818b-8744e22b1394"
+          def _count_polluted(ds, cutoff, only_titles=None):
+              try:
+                  rows = query_all(ds)
+              except Exception:
+                  return 0, []
+              hits = [r for r in rows if (r.get("created_time") or "") >= cutoff
+                      and (only_titles is None or title_of(r) in only_titles)]
+              return len(hits), [title_of(r) for r in hits[:5]]
+          _p1, _ = _count_polluted(PODCAST_AUTHOR_DS, "2026-12-06T14:50:00")
+          _p2, _ = _count_polluted(MOVIE_CAT_DS, "2026-12-06T17:00:00", BOOK_ONLY_CATEGORIES)
+          print(f"CLEANUP_PENDING podcast={_p1} moviecat={_p2}", flush=True)
+          if _p1 == 0 and _p2 == 0:
+              print("CLEANUP_SHORT_CIRCUIT=nothing to clean", flush=True)
+              raise SystemExit(0)
+
           MOVIE_CAT_DS = "6a7ea46f-73e6-8383-818b-8744e22b1394"
           rows = query_all(MOVIE_CAT_DS)
           pollute2 = [

@@ -673,9 +673,8 @@ jobs:
 
           nh = NotionHelper(type="book")
           ds = nh.book_data_source_id
-          cat_ds = getattr(nh, "category_data_source_id", None)
-          # 图书的分类库在配置里是 reading_category_*，映射成无前缀后 CATEGORY_DATA_SOURCE_ID 才能拿到
-          cat_ds = cat_ds or env.get("CATEGORY_DATA_SOURCE_ID")
+          # 图书分类库必须用 READING_CATEGORY_*：无前缀 CATEGORY_* 可能来自 DATE_ALIAS 的电影侧别名（指向电影分类库）
+          cat_ds = env.get("READING_CATEGORY_DATA_SOURCE_ID") or getattr(nh, "category_data_source_id", None) or env.get("CATEGORY_DATA_SOURCE_ID")
           print(f"CATEGORYFIX_ENV book_ds={'<已设置>' if ds else '<空>'} category_ds={'<已设置>' if cat_ds else '<空>'}", flush=True)
           if not ds or not cat_ds:
               print("CATEGORYFIX_SKIPPED=missing data source", flush=True)

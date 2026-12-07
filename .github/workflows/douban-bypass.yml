@@ -46,8 +46,13 @@ on:
       repair:
         description: 是否执行数据修复步骤（耗时较长，可单独关闭只做核验）
         required: false
-        default: 'true'
+        default: 'false'
         type: string
+
+  schedule:
+    # 每天增量同步一次（UTC 20:17 = 北京 04:17，避开 GitHub 整点拥堵）
+    # 注意：schedule 事件不填充 inputs，各步骤条件均带 github.event_name == 'schedule' 兜底
+    - cron: '17 20 * * *'
 
 permissions:
   contents: read
@@ -62,15 +67,12 @@ env:
   SYNC_POLICY_STATE_PATH: ${{ github.workspace }}/notionhub-state.json
   SYNC_POLICY_REPORT_PATH: ${{ github.workspace }}/notionhub-service-report.json
   NOTIONHUB_TARGET_RESULTS_PATH: ${{ github.workspace }}/notionhub-target-results.json
-  RELATION_LIMIT: '1200'
-  COVER_LIMIT: '1200'
-  CREDIT_LIMIT: '300'
 
 jobs:
   bypass:
     name: 同步豆瓣（无服务端授权）
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 360
     env:
       DOUBAN_CONFIG: ${{ secrets.DOUBAN_CONFIG }}
     steps:
@@ -104,6 +106,14 @@ jobs:
           echo "BUNDLE_DIR=$BUNDLE_DIR" >> "$GITHUB_ENV"
           echo "--- douban2notion 内容（付费版应为 douban.py ≈ 116KB） ---"
           ls -l "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion" | awk '{print "  " $5 "  " $9}'
+          # 生成 pip 缓存指纹（两个 requirements 的内容 hash），供 setup-python 的 cache 使用
+          {
+            cat "$BUNDLE_DIR/runner/requirements.txt" 2>/dev/null || true
+            echo "---"
+            cat "$BUNDLE_DIR/runner/scripts/douban2notion/requirements.txt" 2>/dev/null || true
+          } | sha256sum | awk '{print $1}' > pip-requirements.key
+          echo "pip cache key: $(cat pip-requirements.key)"
+
           echo "--- 修复模块 ---"
           ls "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion" | grep -E 'cover|image|credit|relation|optional' || true
 
@@ -111,6 +121,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: pip-requirements.key
 
       - name: 安装运行依赖
         shell: bash
@@ -150,6 +162,36 @@ jobs:
           } >> "$GITHUB_ENV"
           printf '{}' > "$SYNC_POLICY_STATE_PATH"
 
+          # 付费模板的日期/作者/出版社库是「无前缀」命名，
+          # 把 BOOK_* / MOVIE_* 别名到无前缀，供同步进程实时读取。
+          python3 - <<'PY'
+          import json
+          import os
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          notion_data = config.get("DOUBAN_NOTION_DATA", {})
+          if isinstance(notion_data, str):
+              try:
+                  notion_data = json.loads(notion_data)
+              except Exception:
+                  notion_data = {}
+
+          mapping = {}
+          for key, value in notion_data.items():
+              upper = key.upper()
+              for prefix in ("BOOK_", "MOVIE_"):
+                  for period in ("DAY", "WEEK", "MONTH", "YEAR", "PRESS", "AUTHOR", "CATEGORY"):
+                      if upper.startswith(f"{prefix}{period}_"):
+                          target = upper.replace(f"{prefix}{period}_", f"{period}_", 1)
+                          if target not in os.environ:
+                              mapping[target] = str(value)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              for k, v in mapping.items():
+                  handle.write(f"{k}={v}\n")
+          print(f"DATE_ALIAS_ADDED={len(mapping)} " + ",".join(sorted(mapping)[:12]))
+          PY
+
+
       - name: 验证权益与条数上限（由 runner 自身的策略模块判定）
         shell: bash
         run: |
@@ -178,7 +220,7 @@ jobs:
 
       - name: 同步豆瓣电影
         id: movie
-        if: contains(inputs.stages, 'movie')
+        if: github.event_name == 'schedule' || contains(inputs.stages, 'movie')
         continue-on-error: true
         shell: bash
         env:
@@ -191,7 +233,7 @@ jobs:
 
       - name: 同步豆瓣图书
         id: book
-        if: contains(inputs.stages, 'book')
+        if: github.event_name == 'schedule' || contains(inputs.stages, 'book')
         continue-on-error: true
         shell: bash
         env:
@@ -215,8 +257,18 @@ jobs:
           cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job podcast
 
+      - name: 恢复 NeoDB miss 缓存（跨 run 持久化）
+        # 恢复时文件尚不存在 → key 的 hash 为空，靠 restore-keys 前缀取最近一次快照；
+        # 保存时（post-job）文件已写入 → hash 变化即存新条目，miss 列表只增不减。
+        uses: actions/cache@v4
+        with:
+          path: neodb-miss-cache.json
+          key: neodb-miss-${{ hashFiles('neodb-miss-cache.json') }}
+          restore-keys: |
+            neodb-miss-
+
       - name: 修复 1/4：补齐模板属性（封面等）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -259,7 +311,7 @@ jobs:
           PY
 
       - name: 修复 2/4：演职员回填（限条数，防豆瓣风控）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -281,6 +333,22 @@ jobs:
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
           limit = int(env.get("CREDIT_LIMIT", "300"))
+          # 短路预检：没有缺演职员的电影时直接结束（避免空跑模块查询）
+          from douban2notion.notion_helper import NotionHelper as _NH
+          _nh = _NH(type="movie")
+          if _nh.movie_data_source_id:
+              _flt = {"or": [
+                  {"property": "演员", "relation": {"is_empty": True}},
+                  {"property": "导演", "relation": {"is_empty": True}},
+              ]}
+              try:
+                  _probe = _nh.query(data_source_id=_nh.movie_data_source_id, filter=_flt, page_size= 1)
+                  _pending = _probe.get("has_more") or len(_probe.get("results", [])) > 0
+              except Exception:
+                  _pending = True
+              if not _pending:
+                  print("CREDITS_SHORT_CIRCUIT=no missing credits", flush=True)
+                  raise SystemExit(0)
           module = importlib.import_module("douban2notion.fix_missing_credits")
           original = module.NotionHelper.query
           state = {"used": 0}
@@ -314,7 +382,7 @@ jobs:
           PY
 
       - name: 修复 3/4：日期关系（限条数）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         timeout-minutes: 40
         shell: bash
         run: |
@@ -344,6 +412,22 @@ jobs:
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
           limit = int(env.get("RELATION_LIMIT", "250"))
+          # 短路预检：电影/图书均无缺失日期关系时直接结束
+          from douban2notion.notion_helper import NotionHelper as _NH
+          _nh = _NH(type="movie")
+          _pending_any = False
+          for _ds, _lbl in ((_nh.movie_data_source_id, "movie"), (_nh.book_data_source_id, "book")):
+              if not _ds or _pending_any:
+                  continue
+              try:
+                  _probe = _nh.query(data_source_id=_ds, filter={"property": "年", "relation": {"is_empty": True}}, page_size=1)
+                  if _probe.get("has_more") or len(_probe.get("results", [])) > 0:
+                      _pending_any = True
+              except Exception:
+                  _pending_any = True
+          if not _pending_any:
+              print("RELATIONS_SHORT_CIRCUIT=no missing date relations", flush=True)
+              raise SystemExit(0)
           module = importlib.import_module("douban2notion.fix_missing_date_relations")
           original = getattr(module.NotionHelper, "query_all", None)
           if original is not None:
@@ -361,7 +445,7 @@ jobs:
           PY
 
       - name: 修复 4/4：封面外链转存为 Notion 自有文件（限条数）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         timeout-minutes: 40
         shell: bash
         run: |
@@ -384,6 +468,25 @@ jobs:
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
           limit = int(env.get("COVER_LIMIT", "250"))
+          # 短路预检：所有页面已有 cover 时直接结束（Notion query 过滤 page cover 需要 API filter
+          # 不支持 cover 过滤，改用一次性 query_all 计数——条目 1100+895 时约 20 个分页请求，仍远快于空跑模块）
+          from douban2notion.notion_helper import NotionHelper as _NH
+          _nh = _NH(type="movie")
+          _missing = 0
+          for _ds in (_nh.movie_data_source_id, _nh.book_data_source_id):
+              if not _ds:
+                  continue
+              try:
+                  for _row in _nh.query_all(_ds):
+                      if not _row.get("cover"):
+                          _missing += 1
+              except Exception:
+                  _missing = 1
+                  break
+          if _missing == 0:
+              print("COVERS_SHORT_CIRCUIT=all pages have covers", flush=True)
+              raise SystemExit(0)
+          print(f"COVERS_MISSING_ESTIMATE={_missing}", flush=True)
           module = importlib.import_module("douban2notion.ensure_database_covers")
           original = getattr(module.NotionHelper, "query_all", None)
           if original is not None:
@@ -400,8 +503,236 @@ jobs:
           print(f"COVERS_LIMIT={limit}", flush=True)
           PY
 
+
+      - name: 修复 5/5：图书作者/出版社回填（限条数，防豆瓣风控）
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
+        timeout-minutes: 150
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
+          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
+          python3 - <<'PY'
+          import importlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+
+          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
+          script_root = os.path.abspath(os.path.join(os.getcwd(), ".."))
+          sys.path.insert(0, runner_root)
+          sys.path.insert(0, script_root)
+          from notionhub_runner.env import apply_service_env
+
+          env = dict(os.environ)
+          apply_service_env(env, "douban")
+          for prefixed, target in (
+              ("READING_AUTHOR_DATA_SOURCE_ID", "AUTHOR_DATA_SOURCE_ID"),
+              ("READING_AUTHOR_DATABASE_ID", "AUTHOR_DATABASE_ID"),
+              ("READING_PUBLISHER_DATA_SOURCE_ID", "PRESS_DATA_SOURCE_ID"),
+              ("READING_PUBLISHER_DATABASE_ID", "PRESS_DATABASE_ID"),
+          ):
+              # 无条件覆盖：apply_service_env 自带的 AUTHOR_* 指向播客模板库，图书必须用 READING_*
+              if prefixed in env and env.get(prefixed):
+                  env[target] = env[prefixed]
+          os.environ.update({k: str(v) for k, v in env.items() if v is not None})
+
+          print(f"BOOKFIX_ENV_ALIAS AUTHOR_DS={env.get('AUTHOR_DATA_SOURCE_ID')} PRESS_DS={env.get('PRESS_DATA_SOURCE_ID')}", flush=True)
+          for key in ("NOTION_TOKEN", "BOOK_DATA_SOURCE_ID", "AUTHOR_DATA_SOURCE_ID", "PRESS_DATA_SOURCE_ID"):
+              print(f"BOOKFIX_ENV_{key}={'<已设置>' if env.get(key) else '<空>'}", flush=True)
+
+          limit = int(env.get("BOOK_CREDIT_LIMIT", "900"))
+          douban2notion = importlib.import_module("douban2notion.douban")
+          from douban2notion.notion_helper import NotionHelper
+
+          nh = NotionHelper(type="book")
+          if not nh.book_data_source_id:
+              print("BOOKFIX_ERROR=未找到 BOOK_DATA_SOURCE_ID", flush=True)
+              raise SystemExit(0)
+          if not nh.author_data_source_id:
+              print("BOOKFIX_ERROR=未找到 AUTHOR_DATA_SOURCE_ID", flush=True)
+              raise SystemExit(0)
+          if not nh.publisher_data_source_id:
+              print("BOOKFIX_ERROR=未找到 PRESS_DATA_SOURCE_ID", flush=True)
+              raise SystemExit(0)
+
+          # update_person_database 期待 database_id（内部 resolve_data_source_id 会把它当 database 查）。
+          # 直接传 data_source UUID 会报 Could not find database；传对应 DATABASE_ID 即可正确补建「豆瓣」url 属性。
+          for label, db_id, ds_id in (
+              ("作者", env.get("AUTHOR_DATABASE_ID"), nh.author_data_source_id),
+              ("出版社", env.get("PRESS_DATABASE_ID"), nh.publisher_data_source_id),
+          ):
+              target = db_id
+              if not target:
+                  try:
+                      target = nh.resolve_database_id(ds_id)
+                  except Exception:
+                      target = None
+              if not target:
+                  print(f"BOOKFIX_PERSON_SCHEMA[{label}] WARN: 无 database_id，跳过 schema-ensure", flush=True)
+                  continue
+              try:
+                  nh.update_person_database(target)
+                  print(f"BOOKFIX_PERSON_SCHEMA[{label}] ensured db={target}", flush=True)
+              except Exception as e:
+                  print(f"BOOKFIX_PERSON_SCHEMA[{label}] WARN: {e}", flush=True)
+
+          def relation_ids(prop):
+              if not prop or prop.get("type") != "relation":
+                  return []
+              return [r.get("id") for r in prop.get("relation", [])]
+
+          filter_obj = {
+              "or": [
+                  {"property": "作者", "relation": {"is_empty": True}},
+                  {"property": "出版社", "relation": {"is_empty": True}},
+              ]
+          }
+          print("BOOKFIX: 查询作者或出版社为空的图书...", flush=True)
+          results, cursor = [], None
+          while True:
+              kwargs = {"data_source_id": nh.book_data_source_id, "filter": filter_obj, "page_size": 100}
+              if cursor:
+                  kwargs["start_cursor"] = cursor
+              response = nh.query(**kwargs)
+              results.extend(response.get("results", []))
+              cursor = response.get("next_cursor")
+              if not response.get("has_more"):
+                  break
+
+          total_missing = len(results)
+          print(f"BOOKFIX_MISSING={total_missing}", flush=True)
+          if total_missing == 0:
+              print("BOOKFIX_SHORT_CIRCUIT=already complete", flush=True)
+              raise SystemExit(0)
+          targets = results[:limit]
+          print(f"BOOKFIX_TARGETS={len(targets)} (limit={limit})", flush=True)
+
+          FRODO_HEADERS = {
+              "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.16(0x18001023) NetType/WIFI Language/zh_CN",
+              "Referer": "https://servicewechat.com/wx2f9b06c1de1ccfca/84/page-frame.html",
+          }
+
+          def frodo_book(douban_id):
+              import requests
+              url = f"https://frodo.douban.com/api/v2/book/{douban_id}"
+              try:
+                  resp = requests.get(url, params={"apiKey": "0ac44ae016490db2204ce0a042db2916"},
+                                      headers=FRODO_HEADERS, timeout=(10, 30))
+                  if resp.ok:
+                      return resp.json()
+              except Exception:
+                  pass
+              return None
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def emit_progress(line):
+              print(line, flush=True)
+              if summary_path:
+                  try:
+                      with open(summary_path, "a", encoding="utf-8") as handle:
+                          handle.write(line + "\n")
+                  except Exception:
+                      pass
+
+          emit_progress("### 修复 5/5：图书作者/出版社回填")
+          emit_progress(f"- 待处理：{len(targets)} 本（共缺失 {total_missing}，limit={limit}）")
+
+          updated = skipped = failed = no_credits = frodo_calls = 0
+          for i, page in enumerate(targets):
+              props = page.get("properties", {})
+              title = ""
+              for v in props.values():
+                  if v.get("type") == "title":
+                      title = "".join(t.get("plain_text", "") for t in v.get("title", []))
+                      break
+              progress = f"图书作者回填 [{i + 1}/{len(targets)}] {title}"
+
+              if (i + 1) % 50 == 0:
+                  emit_progress(f"- 进度 {i + 1}/{len(targets)}：已更新 {updated}，失败 {failed}，跳过 {skipped}")
+                  print(f"::notice title=5/5 进度::已处理 {i + 1}/{len(targets)}（更新 {updated} / 失败 {failed}）", flush=True)
+
+              url_prop = props.get("豆瓣")
+              douban_url = url_prop.get("url") if url_prop and url_prop.get("type") == "url" else None
+              m = re.search(r"/subject/(\d+)", douban_url or "")
+              if not m:
+                  skipped += 1
+                  continue
+              douban_id = m.group(1)
+
+              has_author = bool(relation_ids(props.get("作者")))
+              has_press = bool(relation_ids(props.get("出版社")))
+              update_props = {}
+              detail = None
+
+              # ---- 作者：credits 优先，一次 frodo 详情兜底（detail 同时服务出版社） ----
+              if not has_author:
+                  credits = []
+                  try:
+                      credits = douban2notion.get_book_credits(douban_id)
+                  except Exception as e:
+                      print(f"{progress}: ⚠️ get_book_credits 失败 {e}", flush=True)
+                  authors = [x for x in (credits or []) if x.get("category") == "作者"]
+                  if not credits:
+                      no_credits += 1
+                  if authors:
+                      try:
+                          ids = douban2notion.build_person_relations_from_douban(
+                              authors, nh.author_data_source_id, nh
+                          )
+                          if ids:
+                              update_props["作者"] = {"relation": [{"id": pid} for pid in ids]}
+                      except Exception as e:
+                          print(f"{progress}: ⚠️ credits 建作者失败，转 frodo {e}", flush=True)
+                  if "作者" not in update_props:
+                      # 回退：frodo author 列表（这次调用的 detail 后面复用，不再重复请求）
+                      detail = frodo_book(douban_id)
+                      if detail:
+                          frodo_calls += 1
+                          for name in [x.strip() for x in (detail.get("author") or []) if x.strip()][:5]:
+                              rid = douban2notion.get_title_relation_id(
+                                  nh, nh.author_data_source_id, name, douban2notion.USER_ICON_URL
+                              )
+                              if rid:
+                                  update_props.setdefault("作者", {"relation": []})["relation"].append({"id": rid})
+
+              # ---- 出版社：frodo press 字段（复用已取的 detail，避免二次请求） ----
+              if not has_press:
+                  if detail is None:
+                      detail = frodo_book(douban_id)
+                      if detail:
+                          frodo_calls += 1
+                  if detail:
+                      for name in [x.strip() for x in (detail.get("press") or []) if x.strip()]:
+                          rid = douban2notion.get_title_relation_id(
+                              nh, nh.publisher_data_source_id, name, douban2notion.USER_ICON_URL
+                          )
+                          if rid:
+                              update_props.setdefault("出版社", {"relation": []})["relation"].append({"id": rid})
+
+              if update_props:
+                  try:
+                      nh.update_page(page_id=page.get("id"), properties=update_props)
+                      updated += 1
+                      names = " + ".join(k for k in ("作者", "出版社") if k in update_props)
+                      print(f"{progress}: ✅ 已更新 {names}", flush=True)
+                  except Exception as e:
+                      failed += 1
+                      print(f"{progress}: ❌ 更新失败 {e}", flush=True)
+              else:
+                  skipped += 1
+
+              time.sleep(1.0)
+
+          emit_progress(f"- 完成：更新 {updated} / 失败 {failed} / 跳过 {skipped} / no_credits {no_credits} / frodo 请求 {frodo_calls} 次")
+          print(f"BOOKFIX_UPDATED={updated} SKIPPED={skipped} FAILED={failed} NO_CREDITS={no_credits} FRODO_CALLS={frodo_calls}", flush=True)
+          PY
+
       - name: 修复 6/6：图书分类回填（NeoDB 数据源）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         timeout-minutes: 100
         shell: bash
         run: |
@@ -429,9 +760,13 @@ jobs:
           apply_service_env(env, "douban")
           for prefixed, target in (
               ("READING_AUTHOR_DATA_SOURCE_ID", "AUTHOR_DATA_SOURCE_ID"),
+              ("READING_AUTHOR_DATABASE_ID", "AUTHOR_DATABASE_ID"),
               ("READING_PUBLISHER_DATA_SOURCE_ID", "PRESS_DATA_SOURCE_ID"),
+              ("READING_PUBLISHER_DATABASE_ID", "PRESS_DATABASE_ID"),
           ):
-              if prefixed in env and target not in env:
+              # 无条件覆盖：apply_service_env 自带的 AUTHOR_*/PRESS_* 指向播客模板的库，
+              # 图书同步必须用 READING_* 指向的读书模板库。
+              if prefixed in env and env.get(prefixed):
                   env[target] = env[prefixed]
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
@@ -441,15 +776,22 @@ jobs:
 
           nh = NotionHelper(type="book")
           ds = nh.book_data_source_id
-          cat_ds = getattr(nh, "category_data_source_id", None)
-          # 图书的分类库在配置里是 reading_category_*，映射成无前缀后 CATEGORY_DATA_SOURCE_ID 才能拿到
-          cat_ds = cat_ds or env.get("CATEGORY_DATA_SOURCE_ID")
+          # 图书分类库必须用 READING_CATEGORY_*：无前缀 CATEGORY_* 可能来自 DATE_ALIAS 的电影侧别名（指向电影分类库）
+          cat_ds = env.get("READING_CATEGORY_DATA_SOURCE_ID") or getattr(nh, "category_data_source_id", None) or env.get("CATEGORY_DATA_SOURCE_ID")
           print(f"CATEGORYFIX_ENV book_ds={'<已设置>' if ds else '<空>'} category_ds={'<已设置>' if cat_ds else '<空>'}", flush=True)
           if not ds or not cat_ds:
               print("CATEGORYFIX_SKIPPED=missing data source", flush=True)
               raise SystemExit(0)
 
-          # 分类白名单：NeoDB tags 里能对上「类目」的标签（匹配 tag 本身或其前缀）
+          # miss 缓存放 workspace 根，与 actions/cache 的 path: neodb-miss-cache.json 对齐
+          miss_path = os.path.join(os.environ.get("GITHUB_WORKSPACE", os.getcwd()), "neodb-miss-cache.json")
+          try:
+              with open(miss_path, encoding="utf-8") as handle:
+                  miss_cache = set(json.load(handle))
+          except Exception:
+              miss_cache = set()
+          print(f"CATEGORYFIX_MISS_CACHE={len(miss_cache)} (path={miss_path})", flush=True)
+
           CATEGORY_WHITELIST = [
               "小说", "文学", "外国文学", "中国文学", "英国文学", "美国文学", "日本文学", "法国文学",
               "推理小说", "侦探小说", "悬疑", "科幻", "奇幻", "武侠", "随笔", "散文", "诗歌", "戏剧",
@@ -457,6 +799,9 @@ jobs:
               "科普", "科学", "数学", "物理", "生物", "计算机", "编程", "互联网", "人工智能",
               "教育", "成长", "自我管理", "思维", "传记", "回忆录", "艺术", "设计", "音乐", "电影",
               "宗教", "佛学", "国学", "军事", "法律", "医学", "健康", "育儿", "旅行", "美食", "建筑",
+              "中国历史", "世界历史", "近代史", "古代史", "战争史", "思想史", "哲学史", "经济史",
+              "投资", "理财", "创业", "管理", "沟通", "谈判", "领导力", "语言", "语言学习", "英语",
+              "日本", "美国", "法国", "德国", "人类简史", "编程语言",
           ]
 
           def extract_categories(tags):
@@ -519,31 +864,52 @@ jobs:
                   continue
               url_prop = props.get("豆瓣") or {}
               douban_url = url_prop.get("url") if url_prop.get("type") == "url" else None
-              title = ""
-              for v in props.values():
-                  if v.get("type") == "title":
-                      title = "".join(t.get("plain_text", "") for t in v.get("title", []))
-                      break
               if douban_url:
-                  pending.append((row.get("id"), title, douban_url))
+                  pending.append((row.get("id"), douban_url))
 
-          print(f"CATEGORYFIX_PENDING={len(pending)} (limit={limit})", flush=True)
+          # 已知 miss 直接跳过（不发起网络请求、不 sleep）
+          cache_hits = [u for (_, u) in pending if u in miss_cache]
+          pending = [(pid, u) for (pid, u) in pending if u not in miss_cache]
+          print(f"CATEGORYFIX_PENDING={len(pending)} (miss-cache skipped {len(cache_hits)}, limit={limit})", flush=True)
+          if not pending:
+              print("CATEGORYFIX_SHORT_CIRCUIT=already complete or all cached", flush=True)
+              raise SystemExit(0)
           targets = pending[:limit]
 
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def emit_progress(line):
+              print(line, flush=True)
+              if summary_path:
+                  try:
+                      with open(summary_path, "a", encoding="utf-8") as handle:
+                          handle.write(line + "\n")
+                  except Exception:
+                      pass
+
+          emit_progress("### 修复 6/6：图书分类回填（NeoDB）")
+          emit_progress(f"- 待处理：{len(targets)} 本（miss 缓存跳过 {len(cache_hits)}）")
+
           updated = empty_tags = failed = skipped = 0
-          for i, (page_id, title, douban_url) in enumerate(targets):
-              progress = f"图书分类回填 [{i + 1}/{len(targets)}] {title}"
+          for i, (page_id, douban_url) in enumerate(targets):
+              m = re.search(r"/subject/(\d+)", douban_url or "")
+              book_id = m.group(1) if m else douban_url
+              progress = f"图书分类回填 [{i + 1}/{len(targets)}]"
+              if (i + 1) % 50 == 0:
+                  emit_progress(f"- 进度 {i + 1}/{len(targets)}：更新 {updated}，无类目 {empty_tags}，失败 {failed}")
+                  print(f"::notice title=6/6 进度::已处理 {i + 1}/{len(targets)}", flush=True)
               data = neodb_fetch(douban_url)
+              time.sleep(1.2)
               if not data:
                   failed += 1
-                  print(f"{progress}: ❌ NeoDB 无数据", flush=True)
-                  time.sleep(1.2)
+                  miss_cache.add(douban_url)
+                  print(f"{progress}: ❌ NeoDB 无数据（已缓存 miss）", flush=True)
                   continue
               categories = extract_categories(data.get("tags"))
               if not categories:
                   empty_tags += 1
-                  print(f"{progress}: 跳过，NeoDB tags 无类目（tags={str(data.get('tags'))[:80]}）", flush=True)
-                  time.sleep(1.2)
+                  miss_cache.add(douban_url)
+                  print(f"{progress}: 跳过，tags 无类目（已缓存 miss）", flush=True)
                   continue
               relation_ids = []
               for cat in categories:
@@ -552,22 +918,137 @@ jobs:
                       relation_ids.append(rid)
               if not relation_ids:
                   skipped += 1
-                  time.sleep(1.2)
                   continue
               try:
                   nh.update_page(page_id=page_id, properties={"分类": {"relation": [{"id": rid} for rid in relation_ids]}})
                   updated += 1
-                  print(f"{progress}: ✅ {', '.join(categories)}", flush=True)
               except Exception as e:
                   failed += 1
                   print(f"{progress}: ❌ 更新失败 {e}", flush=True)
-              time.sleep(1.2)
 
-          print(f"CATEGORYFIX_UPDATED={updated} EMPTY_TAGS={empty_tags} FAILED={failed} SKIPPED={skipped}", flush=True)
+          # 持久化 miss 缓存
+          try:
+              os.makedirs(os.path.dirname(miss_path), exist_ok=True)
+              with open(miss_path, "w", encoding="utf-8") as handle:
+                  json.dump(sorted(miss_cache), handle, ensure_ascii=False)
+          except Exception as e:
+              print(f"CATEGORYFIX_MISS_CACHE_SAVE_WARN: {e}", flush=True)
+
+          emit_progress(f"- 完成：更新 {updated} / 无类目 {empty_tags} / 失败 {failed} / 跳过 {skipped} / 新增 miss 缓存 {len(miss_cache)}")
+          print(f"CATEGORYFIX_UPDATED={updated} EMPTY_TAGS={empty_tags} FAILED={failed} SKIPPED={skipped} MISS_CACHE={len(miss_cache)}", flush=True)
+          PY
+
+      - name: 修复 7/7：清理误写入的两个库（移入回收站）
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def api(url, payload=None, method=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              m = method or ("POST" if data else "GET")
+              last = None
+              for attempt in range(10):
+                  req = urllib.request.Request(url, data=data, headers=headers, method=m)
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      last = exc
+                      if exc.code != 429:
+                          raise
+                      time.sleep(min(int(exc.headers.get("Retry-After", "5") or 5), 30))
+                  except Exception:
+                      time.sleep(5)
+              raise last
+
+          def title_of(row):
+              for v in (row.get("properties") or {}).values():
+                  if v.get("type") == "title":
+                      return "".join(t.get("plain_text", "") for t in v.get("title", []))
+              return ""
+
+          def query_all(ds):
+              rows, cursor = [], None
+              while True:
+                  body = {"page_size": 100}
+                  if cursor:
+                      body["start_cursor"] = cursor
+                  p = api(f"https://api.notion.com/v1/data_sources/{ds}/query", body)
+                  rows.extend(p.get("results", []))
+                  cursor = p.get("next_cursor")
+                  if not p.get("has_more"):
+                      return rows
+
+          # --- 1) podcast author DB: rows created by the wrong run (>= 2026-12-06T14:50Z) ---
+          PODCAST_AUTHOR_DS = "336ea46f-73e6-8296-b533-07b6fcf3b065"
+          rows = query_all(PODCAST_AUTHOR_DS)
+          pollute = [r for r in rows if (r.get("created_time") or "") >= "2026-12-06T14:50:00"]
+          print(f"CLEANUP_PODCAST_AUTHOR total={len(rows)} polluted={len(pollute)}", flush=True)
+          print("CLEANUP_PODCAST_LIST=" + json.dumps([title_of(r) for r in pollute[:50]], ensure_ascii=False), flush=True)
+          for r in pollute:
+              api(f"https://api.notion.com/v1/pages/{r['id']}", {"in_trash": True}, method="PATCH")
+          print(f"CLEANUP_PODCAST_TRASHED={len(pollute)}", flush=True)
+
+          # --- 2) movie category DB: book-category pages written by earlier wrong 6/6 runs (>= 2026-12-06T17:00Z) ---
+          # 只清理图书白名单类目（传记/随笔/心理学等），保留电影类目（电影/喜剧/动作…）
+          BOOK_ONLY_CATEGORIES = {
+              "传记", "回忆录", "随笔", "散文", "诗歌", "戏剧", "哲学", "心理学", "社会学", "人类学",
+              "政治学", "经济学", "金融", "商业", "科普", "科学", "数学", "物理", "生物", "计算机",
+              "编程", "互联网", "人工智能", "教育", "成长", "自我管理", "思维", "医学", "健康", "育儿",
+              "佛学", "国学", "法学", "建筑", "中国文学", "外国文学", "英国文学", "美国文学", "日本文学",
+              "法国文学", "推理小说", "侦探小说", "武侠", "奇幻", "历史",
+          }
+
+          # 短路预检：两个库都没有待清理行时直接结束
+          PODCAST_AUTHOR_DS = "336ea46f-73e6-8296-b533-07b6fcf3b065"
+          MOVIE_CAT_DS = "6a7ea46f-73e6-8383-818b-8744e22b1394"
+          def _count_polluted(ds, cutoff, only_titles=None):
+              try:
+                  rows = query_all(ds)
+              except Exception:
+                  return 0, []
+              hits = [r for r in rows if (r.get("created_time") or "") >= cutoff
+                      and (only_titles is None or title_of(r) in only_titles)]
+              return len(hits), [title_of(r) for r in hits[:5]]
+          _p1, _ = _count_polluted(PODCAST_AUTHOR_DS, "2026-12-06T14:50:00")
+          _p2, _ = _count_polluted(MOVIE_CAT_DS, "2026-12-06T17:00:00", BOOK_ONLY_CATEGORIES)
+          print(f"CLEANUP_PENDING podcast={_p1} moviecat={_p2}", flush=True)
+          if _p1 == 0 and _p2 == 0:
+              print("CLEANUP_SHORT_CIRCUIT=nothing to clean", flush=True)
+              raise SystemExit(0)
+
+          MOVIE_CAT_DS = "6a7ea46f-73e6-8383-818b-8744e22b1394"
+          rows = query_all(MOVIE_CAT_DS)
+          pollute2 = [
+              r for r in rows
+              if (r.get("created_time") or "") >= "2026-12-06T17:00:00"
+              and title_of(r) in BOOK_ONLY_CATEGORIES
+          ]
+          print(f"CLEANUP_MOVIE_CAT total={len(rows)} polluted={len(pollute2)}", flush=True)
+          print("CLEANUP_MOVIECAT_LIST=" + json.dumps([title_of(r) for r in pollute2[:60]], ensure_ascii=False), flush=True)
+          for r in pollute2:
+              api(f"https://api.notion.com/v1/pages/{r['id']}", {"in_trash": True}, method="PATCH")
+          print(f"CLEANUP_MOVIECAT_TRASHED={len(pollute2)}", flush=True)
           PY
 
       - name: 核验 Notion 数据质量
-        if: always() && inputs.verify == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.verify == 'true')
         shell: bash
         run: |
           set -euo pipefail

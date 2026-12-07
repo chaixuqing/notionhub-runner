@@ -783,9 +783,8 @@ jobs:
               print("CATEGORYFIX_SKIPPED=missing data source", flush=True)
               raise SystemExit(0)
 
-          # NeoDB miss 缓存：随 B-4 的 state 一起持久化（actions/cache 恢复到 SYNC_STATE_DIR）
-          state_dir = os.environ.get("SYNC_STATE_DIR") or os.path.dirname(os.environ.get("SYNC_POLICY_STATE_PATH") or "/tmp")
-          miss_path = os.path.join(state_dir, "neodb-miss-cache.json")
+          # miss 缓存放 workspace 根，与 actions/cache 的 path: neodb-miss-cache.json 对齐
+          miss_path = os.path.join(os.environ.get("GITHUB_WORKSPACE", os.getcwd()), "neodb-miss-cache.json")
           try:
               with open(miss_path, encoding="utf-8") as handle:
                   miss_cache = set(json.load(handle))

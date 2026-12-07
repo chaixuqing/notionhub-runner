@@ -707,7 +707,16 @@ jobs:
               print("CATEGORYFIX_SKIPPED=missing data source", flush=True)
               raise SystemExit(0)
 
-          # 分类白名单：NeoDB tags 里能对上「类目」的标签（匹配 tag 本身或其前缀）
+          # NeoDB miss 缓存：随 B-4 的 state 一起持久化（actions/cache 恢复到 SYNC_STATE_DIR）
+          state_dir = os.environ.get("SYNC_STATE_DIR") or os.path.dirname(os.environ.get("SYNC_POLICY_STATE_PATH") or "/tmp")
+          miss_path = os.path.join(state_dir, "neodb-miss-cache.json")
+          try:
+              with open(miss_path, encoding="utf-8") as handle:
+                  miss_cache = set(json.load(handle))
+          except Exception:
+              miss_cache = set()
+          print(f"CATEGORYFIX_MISS_CACHE={len(miss_cache)} (path={miss_path})", flush=True)
+
           CATEGORY_WHITELIST = [
               "小说", "文学", "外国文学", "中国文学", "英国文学", "美国文学", "日本文学", "法国文学",
               "推理小说", "侦探小说", "悬疑", "科幻", "奇幻", "武侠", "随笔", "散文", "诗歌", "戏剧",
@@ -715,6 +724,9 @@ jobs:
               "科普", "科学", "数学", "物理", "生物", "计算机", "编程", "互联网", "人工智能",
               "教育", "成长", "自我管理", "思维", "传记", "回忆录", "艺术", "设计", "音乐", "电影",
               "宗教", "佛学", "国学", "军事", "法律", "医学", "健康", "育儿", "旅行", "美食", "建筑",
+              "中国历史", "世界历史", "近代史", "古代史", "战争史", "思想史", "哲学史", "经济史",
+              "投资", "理财", "创业", "管理", "沟通", "谈判", "领导力", "语言", "语言学习", "英语",
+              "日本", "美国", "法国", "德国", "人类简史", "编程语言",
           ]
 
           def extract_categories(tags):
@@ -777,31 +789,52 @@ jobs:
                   continue
               url_prop = props.get("豆瓣") or {}
               douban_url = url_prop.get("url") if url_prop.get("type") == "url" else None
-              title = ""
-              for v in props.values():
-                  if v.get("type") == "title":
-                      title = "".join(t.get("plain_text", "") for t in v.get("title", []))
-                      break
               if douban_url:
-                  pending.append((row.get("id"), title, douban_url))
+                  pending.append((row.get("id"), douban_url))
 
-          print(f"CATEGORYFIX_PENDING={len(pending)} (limit={limit})", flush=True)
+          # 已知 miss 直接跳过（不发起网络请求、不 sleep）
+          cache_hits = [u for (_, u) in pending if u in miss_cache]
+          pending = [(pid, u) for (pid, u) in pending if u not in miss_cache]
+          print(f"CATEGORYFIX_PENDING={len(pending)} (miss-cache skipped {len(cache_hits)}, limit={limit})", flush=True)
+          if not pending:
+              print("CATEGORYFIX_SHORT_CIRCUIT=already complete or all cached", flush=True)
+              raise SystemExit(0)
           targets = pending[:limit]
 
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def emit_progress(line):
+              print(line, flush=True)
+              if summary_path:
+                  try:
+                      with open(summary_path, "a", encoding="utf-8") as handle:
+                          handle.write(line + "\n")
+                  except Exception:
+                      pass
+
+          emit_progress("### 修复 6/6：图书分类回填（NeoDB）")
+          emit_progress(f"- 待处理：{len(targets)} 本（miss 缓存跳过 {len(cache_hits)}）")
+
           updated = empty_tags = failed = skipped = 0
-          for i, (page_id, title, douban_url) in enumerate(targets):
-              progress = f"图书分类回填 [{i + 1}/{len(targets)}] {title}"
+          for i, (page_id, douban_url) in enumerate(targets):
+              m = re.search(r"/subject/(\d+)", douban_url or "")
+              book_id = m.group(1) if m else douban_url
+              progress = f"图书分类回填 [{i + 1}/{len(targets)}]"
+              if (i + 1) % 50 == 0:
+                  emit_progress(f"- 进度 {i + 1}/{len(targets)}：更新 {updated}，无类目 {empty_tags}，失败 {failed}")
+                  print(f"::notice title=6/6 进度::已处理 {i + 1}/{len(targets)}", flush=True)
               data = neodb_fetch(douban_url)
+              time.sleep(1.2)
               if not data:
                   failed += 1
-                  print(f"{progress}: ❌ NeoDB 无数据", flush=True)
-                  time.sleep(1.2)
+                  miss_cache.add(douban_url)
+                  print(f"{progress}: ❌ NeoDB 无数据（已缓存 miss）", flush=True)
                   continue
               categories = extract_categories(data.get("tags"))
               if not categories:
                   empty_tags += 1
-                  print(f"{progress}: 跳过，NeoDB tags 无类目（tags={str(data.get('tags'))[:80]}）", flush=True)
-                  time.sleep(1.2)
+                  miss_cache.add(douban_url)
+                  print(f"{progress}: 跳过，tags 无类目（已缓存 miss）", flush=True)
                   continue
               relation_ids = []
               for cat in categories:
@@ -810,20 +843,25 @@ jobs:
                       relation_ids.append(rid)
               if not relation_ids:
                   skipped += 1
-                  time.sleep(1.2)
                   continue
               try:
                   nh.update_page(page_id=page_id, properties={"分类": {"relation": [{"id": rid} for rid in relation_ids]}})
                   updated += 1
-                  print(f"{progress}: ✅ {', '.join(categories)}", flush=True)
               except Exception as e:
                   failed += 1
                   print(f"{progress}: ❌ 更新失败 {e}", flush=True)
-              time.sleep(1.2)
 
-          print(f"CATEGORYFIX_UPDATED={updated} EMPTY_TAGS={empty_tags} FAILED={failed} SKIPPED={skipped}", flush=True)
+          # 持久化 miss 缓存
+          try:
+              os.makedirs(os.path.dirname(miss_path), exist_ok=True)
+              with open(miss_path, "w", encoding="utf-8") as handle:
+                  json.dump(sorted(miss_cache), handle, ensure_ascii=False)
+          except Exception as e:
+              print(f"CATEGORYFIX_MISS_CACHE_SAVE_WARN: {e}", flush=True)
+
+          emit_progress(f"- 完成：更新 {updated} / 无类目 {empty_tags} / 失败 {failed} / 跳过 {skipped} / 新增 miss 缓存 {len(miss_cache)}")
+          print(f"CATEGORYFIX_UPDATED={updated} EMPTY_TAGS={empty_tags} FAILED={failed} SKIPPED={skipped} MISS_CACHE={len(miss_cache)}", flush=True)
           PY
-
 
       - name: 修复 7/7：清理误写入的两个库（移入回收站）
         if: always() && inputs.repair == 'true'

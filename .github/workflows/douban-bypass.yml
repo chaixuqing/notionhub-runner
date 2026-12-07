@@ -1405,6 +1405,63 @@ jobs:
               print(f"MOVIESTATUS_SAMPLE[{name}]=" + json.dumps(titles[:5], ensure_ascii=False))
           PY
 
+
+      - name: 探针：定位页面 d8bea46f（search + 各类型 retrieve）
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+
+          def api(url, payload=None, method=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              m = method or ("POST" if data else "GET")
+              for attempt in range(5):
+                  req = urllib.request.Request(url, data=data, headers=headers, method=m)
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      if exc.code == 429:
+                          time.sleep(5)
+                          continue
+                      raise
+              return None
+
+          try:
+              res = api("https://api.notion.com/v1/search", {"query": "在看", "page_size": 10})
+              for r in res.get("results", []):
+                  title = ""
+                  for v in (r.get("properties") or {}).values():
+                      if v.get("type") == "title":
+                          title = "".join(t.get("plain_text", "") for t in v.get("title", []))
+                          break
+                  print(f"SEARCH_HIT id={r.get('id')} type={r.get('object')} title={json.dumps(title, ensure_ascii=False)} url={r.get('url','')}")
+          except Exception as exc:
+              print(f"SEARCH_ERROR={exc}")
+
+          for kind in ("blocks", "pages", "data_sources", "databases"):
+              try:
+                  o = api(f"https://api.notion.com/v1/{kind}/d8bea46f-73e6-834c-91f3-816c942d005")
+                  parent = json.dumps(o.get("parent", {}), ensure_ascii=False)[:160]
+                  print(f"{kind.upper()}_OK id={o.get('id')} type={o.get('object')} parent={parent}")
+              except Exception as exc:
+                  print(f"{kind.upper()}_ERR={exc}")
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash

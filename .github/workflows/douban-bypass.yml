@@ -49,6 +49,11 @@ on:
         default: 'false'
         type: string
 
+  schedule:
+    # 每天增量同步一次（UTC 20:17 = 北京 04:17，避开 GitHub 整点拥堵）
+    # 注意：schedule 事件不填充 inputs，各步骤条件均带 github.event_name == 'schedule' 兜底
+    - cron: '17 20 * * *'
+
 permissions:
   contents: read
 
@@ -215,7 +220,7 @@ jobs:
 
       - name: 同步豆瓣电影
         id: movie
-        if: contains(inputs.stages, 'movie')
+        if: github.event_name == 'schedule' || contains(inputs.stages, 'movie')
         continue-on-error: true
         shell: bash
         env:
@@ -228,7 +233,7 @@ jobs:
 
       - name: 同步豆瓣图书
         id: book
-        if: contains(inputs.stages, 'book')
+        if: github.event_name == 'schedule' || contains(inputs.stages, 'book')
         continue-on-error: true
         shell: bash
         env:
@@ -252,8 +257,18 @@ jobs:
           cd "$BUNDLE_DIR/runner"
           python -m notionhub_runner sync douban --job podcast
 
+      - name: 恢复 NeoDB miss 缓存（跨 run 持久化）
+        # 恢复时文件尚不存在 → key 的 hash 为空，靠 restore-keys 前缀取最近一次快照；
+        # 保存时（post-job）文件已写入 → hash 变化即存新条目，miss 列表只增不减。
+        uses: actions/cache@v4
+        with:
+          path: neodb-miss-cache.json
+          key: neodb-miss-${{ hashFiles('neodb-miss-cache.json') }}
+          restore-keys: |
+            neodb-miss-
+
       - name: 修复 1/4：补齐模板属性（封面等）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -296,7 +311,7 @@ jobs:
           PY
 
       - name: 修复 2/4：演职员回填（限条数，防豆瓣风控）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -367,7 +382,7 @@ jobs:
           PY
 
       - name: 修复 3/4：日期关系（限条数）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         timeout-minutes: 40
         shell: bash
         run: |
@@ -430,7 +445,7 @@ jobs:
           PY
 
       - name: 修复 4/4：封面外链转存为 Notion 自有文件（限条数）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         timeout-minutes: 40
         shell: bash
         run: |
@@ -490,7 +505,7 @@ jobs:
 
 
       - name: 修复 5/5：图书作者/出版社回填（限条数，防豆瓣风控）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         timeout-minutes: 150
         shell: bash
         run: |
@@ -717,7 +732,7 @@ jobs:
           PY
 
       - name: 修复 6/6：图书分类回填（NeoDB 数据源）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         timeout-minutes: 100
         shell: bash
         run: |
@@ -925,7 +940,7 @@ jobs:
           PY
 
       - name: 修复 7/7：清理误写入的两个库（移入回收站）
-        if: always() && inputs.repair == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.repair == 'true')
         timeout-minutes: 30
         shell: bash
         run: |
@@ -1034,7 +1049,7 @@ jobs:
           PY
 
       - name: 核验 Notion 数据质量
-        if: always() && inputs.verify == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.verify == 'true')
         shell: bash
         run: |
           set -euo pipefail

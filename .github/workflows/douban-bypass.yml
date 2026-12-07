@@ -318,6 +318,22 @@ jobs:
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
           limit = int(env.get("CREDIT_LIMIT", "300"))
+          # 短路预检：没有缺演职员的电影时直接结束（避免空跑模块查询）
+          from douban2notion.notion_helper import NotionHelper as _NH
+          _nh = _NH(type="movie")
+          if _nh.movie_data_source_id:
+              _flt = {"or": [
+                  {"property": "演员", "relation": {"is_empty": True}},
+                  {"property": "导演", "relation": {"is_empty": True}},
+              ]}
+              try:
+                  _probe = _nh.query(data_source_id=_nh.movie_data_source_id, filter=_flt, page_size= 1)
+                  _pending = _probe.get("has_more") or len(_probe.get("results", [])) > 0
+              except Exception:
+                  _pending = True
+              if not _pending:
+                  print("CREDITS_SHORT_CIRCUIT=no missing credits", flush=True)
+                  raise SystemExit(0)
           module = importlib.import_module("douban2notion.fix_missing_credits")
           original = module.NotionHelper.query
           state = {"used": 0}
@@ -381,6 +397,22 @@ jobs:
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
           limit = int(env.get("RELATION_LIMIT", "250"))
+          # 短路预检：电影/图书均无缺失日期关系时直接结束
+          from douban2notion.notion_helper import NotionHelper as _NH
+          _nh = _NH(type="movie")
+          _pending_any = False
+          for _ds, _lbl in ((_nh.movie_data_source_id, "movie"), (_nh.book_data_source_id, "book")):
+              if not _ds or _pending_any:
+                  continue
+              try:
+                  _probe = _nh.query(data_source_id=_ds, filter={"property": "年", "relation": {"is_empty": True}}, page_size=1)
+                  if _probe.get("has_more") or len(_probe.get("results", [])) > 0:
+                      _pending_any = True
+              except Exception:
+                  _pending_any = True
+          if not _pending_any:
+              print("RELATIONS_SHORT_CIRCUIT=no missing date relations", flush=True)
+              raise SystemExit(0)
           module = importlib.import_module("douban2notion.fix_missing_date_relations")
           original = getattr(module.NotionHelper, "query_all", None)
           if original is not None:
@@ -421,6 +453,25 @@ jobs:
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
           limit = int(env.get("COVER_LIMIT", "250"))
+          # 短路预检：所有页面已有 cover 时直接结束（Notion query 过滤 page cover 需要 API filter
+          # 不支持 cover 过滤，改用一次性 query_all 计数——条目 1100+895 时约 20 个分页请求，仍远快于空跑模块）
+          from douban2notion.notion_helper import NotionHelper as _NH
+          _nh = _NH(type="movie")
+          _missing = 0
+          for _ds in (_nh.movie_data_source_id, _nh.book_data_source_id):
+              if not _ds:
+                  continue
+              try:
+                  for _row in _nh.query_all(_ds):
+                      if not _row.get("cover"):
+                          _missing += 1
+              except Exception:
+                  _missing = 1
+                  break
+          if _missing == 0:
+              print("COVERS_SHORT_CIRCUIT=all pages have covers", flush=True)
+              raise SystemExit(0)
+          print(f"COVERS_MISSING_ESTIMATE={_missing}", flush=True)
           module = importlib.import_module("douban2notion.ensure_database_covers")
           original = getattr(module.NotionHelper, "query_all", None)
           if original is not None:
@@ -929,6 +980,24 @@ jobs:
                   cursor = p.get("next_cursor")
                   if not p.get("has_more"):
                       return rows
+
+          # 短路预检：两个库都没有待清理行时直接结束
+          PODCAST_AUTHOR_DS = "336ea46f-73e6-8296-b533-07b6fcf3b065"
+          MOVIE_CAT_DS = "6a7ea46f-73e6-8383-818b-8744e22b1394"
+          def _count_polluted(ds, cutoff, only_titles=None):
+              try:
+                  rows = query_all(ds)
+              except Exception:
+                  return 0, []
+              hits = [r for r in rows if (r.get("created_time") or "") >= cutoff
+                      and (only_titles is None or title_of(r) in only_titles)]
+              return len(hits), [title_of(r) for r in hits[:5]]
+          _p1, _ = _count_polluted(PODCAST_AUTHOR_DS, "2026-12-06T14:50:00")
+          _p2, _ = _count_polluted(MOVIE_CAT_DS, "2026-12-06T17:00:00", BOOK_ONLY_CATEGORIES)
+          print(f"CLEANUP_PENDING podcast={_p1} moviecat={_p2}", flush=True)
+          if _p1 == 0 and _p2 == 0:
+              print("CLEANUP_SHORT_CIRCUIT=nothing to clean", flush=True)
+              raise SystemExit(0)
 
           # --- 1) podcast author DB: rows created by the wrong run (>= 2026-12-06T14:50Z) ---
           PODCAST_AUTHOR_DS = "336ea46f-73e6-8296-b533-07b6fcf3b065"

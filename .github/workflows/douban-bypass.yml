@@ -1256,6 +1256,50 @@ jobs:
                   print(f"DSCOUNT {key} ERROR={e}")
           PY
 
+
+      - name: 探针：电影分类库行数与样例
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.request
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+          ds = "6a7ea46f-73e6-8383-818b-8744e22b1394"
+          rows, cursor = [], None
+          while True:
+              body = {"page_size": 100}
+              if cursor:
+                  body["start_cursor"] = cursor
+              req = urllib.request.Request(
+                  f"https://api.notion.com/v1/data_sources/{ds}/query",
+                  data=json.dumps(body).encode(), headers=headers, method="POST")
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  p = json.load(resp)
+              rows.extend(p.get("results", []))
+              cursor = p.get("next_cursor")
+              if not p.get("has_more"):
+                  break
+          titles = []
+          for r in rows[:25]:
+              for v in (r.get("properties") or {}).values():
+                  if v.get("type") == "title":
+                      titles.append("".join(t.get("plain_text", "") for t in v.get("title", [])))
+                      break
+          print(f"MOVIECAT_ROWS={len(rows)}")
+          print("MOVIECAT_TITLES=" + json.dumps(titles, ensure_ascii=False))
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash

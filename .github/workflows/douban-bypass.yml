@@ -1192,6 +1192,70 @@ jobs:
               print("PAGE_ID=" + (r.get("id") or ""))
           PY
 
+
+      - name: 探针：env 的 CATEGORY 键与对应库行数
+        if: always() && inputs.verify == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
+          export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+
+          runner_root = os.path.abspath(os.path.join(os.getcwd(), "..", "..", ".."))
+          script_root = os.path.abspath(os.path.join(os.getcwd(), ".."))
+          sys.path.insert(0, runner_root)
+          sys.path.insert(0, script_root)
+          from notionhub_runner.env import apply_service_env
+
+          env = dict(os.environ)
+          apply_service_env(env, "douban")
+          for key in sorted(env):
+              if "CATEGORY" in key:
+                  print(f"ENVDBG {key}={str(env.get(key))[:60]}")
+
+          config = json.loads(os.environ.get("DOUBAN_CONFIG", "{}"))
+          token = config.get("DOUBAN_NOTION_TOKEN", "")
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Notion-Version": "2025-09-03",
+              "Content-Type": "application/json",
+          }
+          for key in ("CATEGORY_DATA_SOURCE_ID", "READING_CATEGORY_DATA_SOURCE_ID"):
+              ds = env.get(key)
+              if not ds:
+                  continue
+              rows, cursor = [], None
+              try:
+                  while True:
+                      body = {"page_size": 100}
+                      if cursor:
+                          body["start_cursor"] = cursor
+                      req = urllib.request.Request(
+                          f"https://api.notion.com/v1/data_sources/{ds}/query",
+                          data=json.dumps(body).encode(), headers=headers, method="POST")
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          p = json.load(resp)
+                      rows.extend(p.get("results", []))
+                      cursor = p.get("next_cursor")
+                      if not p.get("has_more"):
+                          break
+                  titles = []
+                  for r in rows[:15]:
+                      for v in (r.get("properties") or {}).values():
+                          if v.get("type") == "title":
+                              titles.append("".join(t.get("plain_text", "") for t in v.get("title", [])))
+                              break
+                  print(f"DSCOUNT {key} rows={len(rows)} sample={json.dumps(titles, ensure_ascii=False)}")
+              except Exception as e:
+                  print(f"DSCOUNT {key} ERROR={e}")
+          PY
+
       - name: 生成运行摘要
         if: always()
         shell: bash

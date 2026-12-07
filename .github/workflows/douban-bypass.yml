@@ -437,7 +437,6 @@ jobs:
           cd "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
           export PYTHONPATH="$BUNDLE_DIR/runner:$BUNDLE_DIR/runner/scripts/douban2notion:$BUNDLE_DIR/runner/scripts/notionhub-core:${PYTHONPATH:-}"
           python3 - <<'PY'
-
           import importlib
           import json
           import os
@@ -453,11 +452,10 @@ jobs:
 
           env = dict(os.environ)
           apply_service_env(env, "douban")
-          # 图书的作者/出版社库需要无前缀的 AUTHOR/PRESS 环境变量。
           for prefixed, target in (
               ("READING_AUTHOR_DATA_SOURCE_ID", "AUTHOR_DATA_SOURCE_ID"),
-              ("READING_PUBLISHER_DATA_SOURCE_ID", "PRESS_DATA_SOURCE_ID"),
               ("READING_AUTHOR_DATABASE_ID", "AUTHOR_DATABASE_ID"),
+              ("READING_PUBLISHER_DATA_SOURCE_ID", "PRESS_DATA_SOURCE_ID"),
               ("READING_PUBLISHER_DATABASE_ID", "PRESS_DATABASE_ID"),
           ):
               # 无条件覆盖：apply_service_env 自带的 AUTHOR_* 指向播客模板库，图书必须用 READING_*
@@ -484,14 +482,24 @@ jobs:
               print("BOOKFIX_ERROR=未找到 PRESS_DATA_SOURCE_ID", flush=True)
               raise SystemExit(0)
 
-          # 关键：作者/出版社库可能没有「豆瓣」URL 属性（电影演员库有，图书侧模板没有）。
-          # get_or_create_person 会用 {"property": "豆瓣", "url": ...} 查询并在建页时写该属性，
-          # 缺属性时每个作者都报 Could not find property with name or id: 豆瓣。
-          # 付费脚本对演员库的解法就是 update_person_database（补建豆瓣 url 属性），这里照做。
-          for label, ds in (("作者", nh.author_data_source_id), ("出版社", nh.publisher_data_source_id)):
+          # update_person_database 期待 database_id（内部 resolve_data_source_id 会把它当 database 查）。
+          # 直接传 data_source UUID 会报 Could not find database；传对应 DATABASE_ID 即可正确补建「豆瓣」url 属性。
+          for label, db_id, ds_id in (
+              ("作者", env.get("AUTHOR_DATABASE_ID"), nh.author_data_source_id),
+              ("出版社", env.get("PRESS_DATABASE_ID"), nh.publisher_data_source_id),
+          ):
+              target = db_id
+              if not target:
+                  try:
+                      target = nh.resolve_database_id(ds_id)
+                  except Exception:
+                      target = None
+              if not target:
+                  print(f"BOOKFIX_PERSON_SCHEMA[{label}] WARN: 无 database_id，跳过 schema-ensure", flush=True)
+                  continue
               try:
-                  added = nh.update_person_database(ds)
-                  print(f"BOOKFIX_PERSON_SCHEMA[{label}] ensured", flush=True)
+                  nh.update_person_database(target)
+                  print(f"BOOKFIX_PERSON_SCHEMA[{label}] ensured db={target}", flush=True)
               except Exception as e:
                   print(f"BOOKFIX_PERSON_SCHEMA[{label}] WARN: {e}", flush=True)
 
@@ -500,7 +508,6 @@ jobs:
                   return []
               return [r.get("id") for r in prop.get("relation", [])]
 
-          # 查询 作者 或 出版社 为空的图书
           filter_obj = {
               "or": [
                   {"property": "作者", "relation": {"is_empty": True}},
@@ -521,6 +528,9 @@ jobs:
 
           total_missing = len(results)
           print(f"BOOKFIX_MISSING={total_missing}", flush=True)
+          if total_missing == 0:
+              print("BOOKFIX_SHORT_CIRCUIT=already complete", flush=True)
+              raise SystemExit(0)
           targets = results[:limit]
           print(f"BOOKFIX_TARGETS={len(targets)} (limit={limit})", flush=True)
 
@@ -541,7 +551,21 @@ jobs:
                   pass
               return None
 
-          updated = skipped = failed = no_credits = 0
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def emit_progress(line):
+              print(line, flush=True)
+              if summary_path:
+                  try:
+                      with open(summary_path, "a", encoding="utf-8") as handle:
+                          handle.write(line + "\n")
+                  except Exception:
+                      pass
+
+          emit_progress("### 修复 5/5：图书作者/出版社回填")
+          emit_progress(f"- 待处理：{len(targets)} 本（共缺失 {total_missing}，limit={limit}）")
+
+          updated = skipped = failed = no_credits = frodo_calls = 0
           for i, page in enumerate(targets):
               props = page.get("properties", {})
               title = ""
@@ -551,6 +575,10 @@ jobs:
                       break
               progress = f"图书作者回填 [{i + 1}/{len(targets)}] {title}"
 
+              if (i + 1) % 50 == 0:
+                  emit_progress(f"- 进度 {i + 1}/{len(targets)}：已更新 {updated}，失败 {failed}，跳过 {skipped}")
+                  print(f"::notice title=5/5 进度::已处理 {i + 1}/{len(targets)}（更新 {updated} / 失败 {failed}）", flush=True)
+
               url_prop = props.get("豆瓣")
               douban_url = url_prop.get("url") if url_prop and url_prop.get("type") == "url" else None
               m = re.search(r"/subject/(\d+)", douban_url or "")
@@ -559,17 +587,21 @@ jobs:
                   continue
               douban_id = m.group(1)
 
+              has_author = bool(relation_ids(props.get("作者")))
+              has_press = bool(relation_ids(props.get("出版社")))
               update_props = {}
+              detail = None
 
-              # ---- 作者：get_book_credits（与付费脚本建行分支同一数据源） ----
-              if not relation_ids(props.get("作者")):
+              # ---- 作者：credits 优先，一次 frodo 详情兜底（detail 同时服务出版社） ----
+              if not has_author:
+                  credits = []
                   try:
                       credits = douban2notion.get_book_credits(douban_id)
                   except Exception as e:
-                      print(f"{progress}: ❌ 获取作者失败 {e}", flush=True)
-                      credits = []
-                      failed += 0
+                      print(f"{progress}: ⚠️ get_book_credits 失败 {e}", flush=True)
                   authors = [x for x in (credits or []) if x.get("category") == "作者"]
+                  if not credits:
+                      no_credits += 1
                   if authors:
                       try:
                           ids = douban2notion.build_person_relations_from_douban(
@@ -578,28 +610,25 @@ jobs:
                           if ids:
                               update_props["作者"] = {"relation": [{"id": pid} for pid in ids]}
                       except Exception as e:
-                          print(f"{progress}: ❌ 创建作者关联失败 {e}", flush=True)
+                          print(f"{progress}: ⚠️ credits 建作者失败，转 frodo {e}", flush=True)
+                  if "作者" not in update_props:
+                      # 回退：frodo author 列表（这次调用的 detail 后面复用，不再重复请求）
+                      detail = frodo_book(douban_id)
+                      if detail:
+                          frodo_calls += 1
+                          for name in [x.strip() for x in (detail.get("author") or []) if x.strip()][:5]:
+                              rid = douban2notion.get_title_relation_id(
+                                  nh, nh.author_data_source_id, name, douban2notion.USER_ICON_URL
+                              )
+                              if rid:
+                                  update_props.setdefault("作者", {"relation": []})["relation"].append({"id": rid})
 
-              # ---- 出版社：frodo 图书详情的 press 字段（list[str]） ----
-              if not update_props.get("作者") and not relation_ids(props.get("作者")):
-                  # credits 没给作者时，回退用 subject.author（建行分支同款逻辑）
-                  detail = frodo_book(douban_id)
-                  if detail:
-                      for name in [x.strip() for x in (detail.get("author") or []) if x.strip()][:5]:
-                          rid = douban2notion.get_title_relation_id(
-                              nh, nh.author_data_source_id, name, douban2notion.USER_ICON_URL
-                          )
-                          if rid:
-                              update_props.setdefault("作者", {"relation": []})["relation"].append({"id": rid})
-                  if not relation_ids(props.get("出版社")) and detail:
-                      for name in [x.strip() for x in (detail.get("press") or []) if x.strip()]:
-                          rid = douban2notion.get_title_relation_id(
-                              nh, nh.publisher_data_source_id, name, douban2notion.USER_ICON_URL
-                          )
-                          if rid:
-                              update_props.setdefault("出版社", {"relation": []})["relation"].append({"id": rid})
-              elif not relation_ids(props.get("出版社")):
-                  detail = frodo_book(douban_id)
+              # ---- 出版社：frodo press 字段（复用已取的 detail，避免二次请求） ----
+              if not has_press:
+                  if detail is None:
+                      detail = frodo_book(douban_id)
+                      if detail:
+                          frodo_calls += 1
                   if detail:
                       for name in [x.strip() for x in (detail.get("press") or []) if x.strip()]:
                           rid = douban2notion.get_title_relation_id(
@@ -612,11 +641,8 @@ jobs:
                   try:
                       nh.update_page(page_id=page.get("id"), properties=update_props)
                       updated += 1
-                      names = []
-                      for k in ("作者", "出版社"):
-                          if k in update_props:
-                              names.append(k)
-                      print(f"{progress}: ✅ 已更新 {' + '.join(names)}", flush=True)
+                      names = " + ".join(k for k in ("作者", "出版社") if k in update_props)
+                      print(f"{progress}: ✅ 已更新 {names}", flush=True)
                   except Exception as e:
                       failed += 1
                       print(f"{progress}: ❌ 更新失败 {e}", flush=True)
@@ -625,7 +651,8 @@ jobs:
 
               time.sleep(1.0)
 
-          print(f"BOOKFIX_UPDATED={updated} SKIPPED={skipped} FAILED={failed} NO_CREDITS={no_credits}", flush=True)
+          emit_progress(f"- 完成：更新 {updated} / 失败 {failed} / 跳过 {skipped} / no_credits {no_credits} / frodo 请求 {frodo_calls} 次")
+          print(f"BOOKFIX_UPDATED={updated} SKIPPED={skipped} FAILED={failed} NO_CREDITS={no_credits} FRODO_CALLS={frodo_calls}", flush=True)
           PY
 
       - name: 修复 6/6：图书分类回填（NeoDB 数据源）

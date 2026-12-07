@@ -119,40 +119,6 @@ jobs:
           cache: 'pip'
           cache-dependency-path: pip-requirements.key
 
-      - name: 配置 Python 环境
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-          cache-dependency-path: pip-requirements.key
-
-      - name: 获取运行程序（公开 CDN，零凭据）
-        shell: bash
-        run: |
-          set -euo pipefail
-          BUNDLE_ARCHIVE="$RUNNER_TEMP/notionhub-runner.tar.gz"
-          BUNDLE_DIR="$RUNNER_TEMP/notionhub-runner"
-          mkdir -p "$BUNDLE_DIR"
-          echo "下载运行程序：$BUNDLE_URL"
-          curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 "$BUNDLE_URL" -o "$BUNDLE_ARCHIVE"
-          echo "sha256: $(sha256sum "$BUNDLE_ARCHIVE" | awk '{print $1}')  bytes: $(wc -c < "$BUNDLE_ARCHIVE")"
-          tar -xzf "$BUNDLE_ARCHIVE" -C "$BUNDLE_DIR"
-          test -d "$BUNDLE_DIR/runner/notionhub_runner"
-          test -d "$BUNDLE_DIR/runner/scripts/notionhub-core"
-          test -d "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion"
-          echo "BUNDLE_DIR=$BUNDLE_DIR" >> "$GITHUB_ENV"
-          echo "--- douban2notion 内容（付费版应为 douban.py ≈ 116KB） ---"
-          ls -l "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion" | awk '{print "  " $5 "  " $9}'
-          echo "--- 修复模块 ---"
-          ls "$BUNDLE_DIR/runner/scripts/douban2notion/douban2notion" | grep -E 'cover|image|credit|relation|optional' || true
-
-      - name: 配置 Python 环境
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-          cache-dependency-path: pip-requirements.key
-
       - name: 安装运行依赖
         shell: bash
         run: |

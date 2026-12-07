@@ -460,7 +460,8 @@ jobs:
               ("READING_AUTHOR_DATABASE_ID", "AUTHOR_DATABASE_ID"),
               ("READING_PUBLISHER_DATABASE_ID", "PRESS_DATABASE_ID"),
           ):
-              if prefixed in env and target not in env:
+              # 无条件覆盖：apply_service_env 自带的 AUTHOR_* 指向播客模板库，图书必须用 READING_*
+              if prefixed in env and env.get(prefixed):
                   env[target] = env[prefixed]
           os.environ.update({k: str(v) for k, v in env.items() if v is not None})
 
